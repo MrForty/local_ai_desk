@@ -145,3 +145,6 @@ Copy-Item target\release\StrataDesk.exe C:\AI\qwen-studio\StrataDesk.exe -Force
 Copy-Item "target\release\bundle\nsis\Strata Desk_1.0.0_x64-setup.exe" C:\AI\qwen-studio\dist\ -Force
 ```
 I test unitari controllano i config derivati per ogni profilo reale e ogni taglia: flag del contesto presente una sola volta, nessuna flag dell'altro motore, extra applicati senza duplicati, `remove_args` rispettato e config originale identico.
+
+## Licenza
+MIT, come Strata: vedi `LICENSE`. `app/src-tauri/src/install.ps1` è l'installer di Strata (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors) e mantiene il suo avviso. Le librerie in `app/ui/vendor` hanno le proprie licenze, elencate in `LICENZE.txt`.
