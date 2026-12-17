@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strata Desk</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="vendor/katex.min.css">
+<link rel="stylesheet" href="chat.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo"><i></i><i></i><i></i></span>Strata Desk</div>
+  <div class="pill" id="st-pill"><span class="dot"></span><span id="st-text">spento</span></div>
+  <div class="top-metrics">
+    <span title="Velocità di decode corrente">⚡ <b id="top-tps">–</b> tok/s</span>
+    <span title="VRAM usata">VRAM <b id="top-vram">–</b></span>
+    <span title="Gateway OpenAI">API <b id="top-api">off</b></span>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button data-tab="models" class="active">Modelli</button>
+  <button data-tab="pc">Questo PC</button>
+  <button data-tab="library">Libreria</button>
+  <button data-tab="monitor">Monitor</button>
+  <button data-tab="chat">Chat</button>
+  <button data-tab="server">Server</button>
+  <button data-tab="update">Aggiornamenti</button>
+</nav>
+
+<main>
+  <!-- MODELS -->
+  <section id="tab-models" class="tab active">
+    <div class="grid2">
+      <div>
+        <h2>Profili</h2>
+        <div id="profiles"></div>
+        <p class="muted small">Profili letti da <code>profiles.json</code>. Lo switch ferma l'intero albero di processi del modello attivo e avvia il nuovo senza finestra console.</p>
+      </div>
+      <div>
+        <h2>Pre-check GPU / RAM <button class="btn ghost sm" id="pc-run">Controlla</button></h2>
+        <div id="precheck" class="card"><span class="muted">Premi «Controlla» per cercare Ollama, LM Studio, llama-server e altri processi che usano la VRAM.</span></div>
+        <h2>Porte <button class="btn ghost sm" id="ports-run">Verifica porte</button></h2>
+        <div id="ports" class="card"></div>
+        <div id="load-error" class="card error hidden"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- THIS PC -->
+  <section id="tab-pc" class="tab">
+    <div class="grid2">
+      <div>
+        <h2>Questo PC <button class="btn ghost sm" id="pc-scan">Rileva di nuovo</button></h2>
+        <div id="pc-hw" class="card"><span class="muted">rilevo scheda video, memoria e disco…</span></div>
+        <h2>Modello consigliato</h2>
+        <div id="pc-pick" class="card"></div>
+      </div>
+      <div>
+        <h2>Messa a punto della velocità</h2>
+        <div id="pc-tune"></div>
+        <p class="muted small">Strata prova le impostazioni alternative del motore su questo PC, in circa 15 minuti, e tiene solo un miglioramento misurato. Il modello attivo viene fermato e poi ricaricato. La messa a punto vale per il contesto scelto nel profilo.</p>
+        <div class="card">
+          <div class="row"><h3 class="grow" id="pc-busy">Attività</h3><button class="btn ghost sm hidden" id="pc-cancel">Annulla</button></div>
+          <div id="pc-prog" class="hidden"><div class="bar"><i id="pc-prog-bar"></i></div><div class="muted small" id="pc-prog-t"></div></div>
+          <pre id="pc-log" class="reqlog">nessuna attività</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- LIBRARY -->
+  <section id="tab-library" class="tab">
+    <div class="grid2">
+      <div>
+        <h2>Catalogo Strata <button class="btn ghost sm" id="l-cat-run">Aggiorna</button></h2>
+        <div id="l-cat" class="card"></div>
+        <h2>Cerca su HuggingFace</h2>
+        <form id="l-find" class="row lib-find"><input id="l-q" class="grow" placeholder="Nome, autore o variante (vuoto: i più scaricati)" aria-label="Cerca su HuggingFace"><button class="btn">Cerca</button></form>
+        <div id="l-hf" class="card"><span class="muted">Trova le versioni di Qwen4-35B-A3B, Qwen3.6-35B-A3B e Ornith 1.5. Prima di scaricare, ogni file viene controllato per questo PC.</span></div>
+      </div>
+      <div>
+        <h2>Spazio e modelli installati</h2>
+        <div id="l-space" class="card"></div>
+        <div id="l-err" class="card error hidden"></div>
+        <div class="card">
+          <div class="row"><h3 class="grow" id="l-busy">Attività</h3><button class="btn ghost sm hidden" id="l-cancel">Annulla</button></div>
+          <div id="l-prog" class="hidden"><div class="bar"><i id="l-prog-bar"></i></div><div class="muted small" id="l-prog-t"></div></div>
+          <pre id="l-log" class="reqlog">nessuna attività</pre>
+        </div>
+        <div id="l-mine"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MONITOR -->
+  <section id="tab-monitor" class="tab">
+    <div class="tiles">
+      <div class="tile"><label>VRAM</label><b id="m-vram">–</b><div class="bar"><i id="m-vram-bar"></i></div></div>
+      <div class="tile"><label>GPU</label><b id="m-gpu">–</b><small id="m-gpu2"></small></div>
+      <div class="tile"><label>RAM sistema</label><b id="m-ram">–</b><div class="bar"><i id="m-ram-bar"></i></div></div>
+      <div class="tile"><label>RAM processo modello</label><b id="m-pram">–</b><small>albero di processi</small></div>
+      <div class="tile"><label>CPU</label><b id="m-cpu">–</b></div>
+      <div class="tile"><label>Contesto</label><b id="m-ctx">–</b><small>massimo del modello attivo</small></div>
+      <div class="tile"><label>Expert in VRAM</label><b id="m-exp">–</b><small id="m-exp2"></small></div>
+      <div class="tile"><label>Cache expert (hit)</label><b id="m-hit">–</b><small>ultima richiesta</small></div>
+      <div class="tile"><label>Ultima richiesta</label><b id="m-dec">–</b><small id="m-pre"></small></div>
+    </div>
+    <div class="card chart-card">
+      <div class="row"><h3>tok/s (ultimi 2 minuti)</h3><span class="muted small" id="chart-max"></span></div>
+      <canvas id="chart" height="140"></canvas>
+    </div>
+    <div class="card log-card">
+      <div class="row">
+        <h3>Log</h3>
+        <input id="log-q" placeholder="Cerca nel log…" class="grow">
+        <label class="chk"><input type="checkbox" id="log-auto" checked> autoscroll</label>
+        <label class="chk"><input type="checkbox" id="log-eng" checked> righe engine</label>
+        <button class="btn ghost sm" id="log-copy">Copia</button>
+        <button class="btn ghost sm" id="log-clear">Pulisci vista</button>
+      </div>
+      <pre id="log"></pre>
+    </div>
+  </section>
+
+  <!-- CHAT -->
+  <section id="tab-chat" class="tab">
+    <aside class="cx-list">
+      <button class="btn" id="clear-chat" title="Ctrl+N">Nuova chat</button>
+      <input id="c-q" placeholder="Cerca nelle chat…" aria-label="Cerca nelle chat">
+      <div id="c-convs"></div>
+    </aside>
+    <div class="cx-main">
+      <div class="cx-head">
+        <button class="ib" id="c-toggle" title="Mostra o nascondi le conversazioni" aria-label="Mostra o nascondi le conversazioni">☰</button>
+        <b id="c-title">Nuova chat</b>
+        <span id="c-ctx" title="Token occupati dalla conversazione dopo l'ultima risposta"></span>
+        <button class="btn ghost sm" id="c-export" title="Salva la conversazione in Markdown">Esporta</button>
+        <button class="btn ghost sm" id="c-set">Impostazioni</button>
+      </div>
+      <div id="c-settings" class="card hidden">
+        <label>System prompt<textarea id="sys" rows="5" placeholder="Sei un assistente utile."></textarea></label>
+        <label>Temperatura <span id="temp-v">0.7</span><input type="range" id="temp" min="0" max="2" step="0.05"></label>
+        <label>Max token per risposta<input type="number" id="maxtok" min="16" max="131072"></label>
+        <label class="chk"><input type="checkbox" id="c-auto"> Apri da sola l'anteprima delle pagine</label>
+      </div>
+      <div id="msgs"></div>
+      <div id="c-note" class="hidden" role="status"></div>
+      <div class="cx-comp">
+        <button class="btn ghost sm hidden" id="c-down">↓ Vai in fondo</button>
+        <div id="c-files"></div>
+        <textarea id="input" rows="1" placeholder="Scrivi un messaggio… (Shift+Invio per andare a capo)" aria-label="Messaggio"></textarea>
+        <div class="cx-bar">
+          <button class="btn ghost sm" id="c-attach" title="Testo, codice o PDF. Puoi anche trascinarli o incollarli.">Allega</button>
+          <input type="file" id="c-file" multiple hidden>
+          <label class="chk grow"><input type="checkbox" id="think"> Ragionamento</label>
+          <button class="btn" id="send">Invia</button>
+          <button class="btn ghost hidden" id="stop" title="Esc">Ferma</button>
+        </div>
+      </div>
+    </div>
+    <aside class="cx-prev hidden" id="c-prev">
+      <div id="p-grip"></div>
+      <div class="p-head">
+        <b id="p-title"></b>
+        <span class="seg" id="p-seg"><button id="p-view">Anteprima</button><button id="p-code">Codice</button></span>
+        <button class="btn ghost sm" id="p-reload" title="Ricarica" aria-label="Ricarica">↻</button>
+        <button class="btn ghost sm" id="p-copy">Copia</button>
+        <button class="btn ghost sm" id="p-save">Salva</button>
+        <button class="ib" id="p-close" title="Chiudi l'anteprima" aria-label="Chiudi l'anteprima">✕</button>
+      </div>
+      <div id="p-body"></div>
+      <div id="p-err" class="hidden"><span id="p-errt"></span><button class="btn sm" id="p-fix">Chiedi la correzione</button></div>
+    </aside>
+  </section>
+
+  <!-- SERVER -->
+  <section id="tab-server" class="tab">
+    <div class="grid2">
+      <div class="card">
+        <h3>Gateway OpenAI-compatibile</h3>
+        <div class="form">
+          <label>Host
+            <select id="s-host"><option value="127.0.0.1">127.0.0.1 (solo questo PC)</option><option value="0.0.0.0">0.0.0.0 (rete locale)</option></select>
+          </label>
+          <label>Porta<input type="number" id="s-port" min="1" max="65535"></label>
+          <label>API key (vuota = nessuna)
+            <div class="row"><input id="s-key" class="grow" spellcheck="false"><button class="btn ghost sm" id="s-gen">Genera</button></div>
+          </label>
+          <label class="chk"><input type="checkbox" id="s-auto"> Avvia il gateway all'apertura dell'app</label>
+          <div class="row">
+            <button class="btn" id="s-save">Salva</button>
+            <button class="btn" id="s-start">Avvia</button>
+            <button class="btn ghost" id="s-stop">Ferma</button>
+          </div>
+          <div id="s-status" class="muted small"></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Collega gli agenti</h3>
+        <div id="snips"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Richieste</h3>
+      <pre id="reqlog" class="reqlog"></pre>
+    </div>
+  </section>
+
+  <!-- UPDATE -->
+  <section id="tab-update" class="tab">
+    <div class="grid2">
+      <div>
+        <h2>Versioni di Strata</h2>
+        <div id="u-installed"></div>
+        <p class="muted small">Ogni versione sta in una cartella propria e la build originale non viene mai modificata. Il cambio vale dal caricamento successivo.</p>
+        <div class="card">
+          <div class="row"><h3 class="grow" id="u-busy">Attività</h3><button class="btn ghost sm hidden" id="u-cancel">Annulla</button></div>
+          <pre id="u-log" class="reqlog">nessuna attività</pre>
+        </div>
+      </div>
+      <div>
+        <h2>Novità <button class="btn ghost sm" id="u-check">Controlla aggiornamenti</button></h2>
+        <div id="u-new" class="card"><span class="muted">Premi «Controlla aggiornamenti» per cercare nuove release su GitHub.</span></div>
+      </div>
+    </div>
+  </section>
+</main>
+<script src="vendor/prism.js"></script>
+<script src="vendor/katex.min.js"></script>
+<script src="app.js"></script>
+<script src="library.js"></script>
+<script src="machine.js"></script>
+<script src="chat.js"></script>
+</body>
+</html>

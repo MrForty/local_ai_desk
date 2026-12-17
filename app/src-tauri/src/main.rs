@@ -1,0 +1,1600 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Strata Desk: desktop front-end for the local Strata engine (model switcher, live monitor,
+//! chat with speed stats, OpenAI-compatible gateway for agents).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::{body::Body, extract::{Request, State}, http::{header, HeaderValue, StatusCode}, response::Response, Router};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::{ipc::Channel, Manager};
+
+mod machine;
+mod models;
+mod update;
+
+const NO_WINDOW: u32 = 0x0800_0000;
+const LOG_CAP: usize = 5000;
+const DEFAULT_BASE: &str = r"C:\AI\qwen-studio";
+
+// ---------------------------------------------------------------- data
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Profile {
+    id: String,
+    name: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    expected_tps: f64,
+    exe: String,
+    args: Vec<String>,
+    cwd: String,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    port: u16,
+    #[serde(default)]
+    log: String,
+    #[serde(default)]
+    context: Option<Context>,
+    /// Model names a client may send ("model" field) to get this profile loaded by the gateway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    aliases: Vec<String>,
+}
+
+/// Context sizes a profile offers. The size is an argument of the ENGINE inside the run config that
+/// server.py reads (--max-context for strata.exe, --max-ctx for strata-q4-lite.exe), so a load writes a
+/// derived copy of that config; the original is never touched.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct Context {
+    #[serde(default)]
+    default: u64,
+    #[serde(default)]
+    choices: Vec<u64>,
+    #[serde(default)]
+    arg: String,
+    #[serde(default)]
+    extra_args: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    extra_env: HashMap<String, HashMap<String, String>>,
+    /// flags (with their value, if any) taken out of the derived config for a size
+    #[serde(default)]
+    remove_args: HashMap<String, Vec<String>>,
+    /// informative tok/s per size, shown as a tooltip
+    #[serde(default)]
+    expected_tps: HashMap<String, Value>,
+}
+
+fn remove_arg(args: &mut Vec<Value>, flag: &str) {
+    while let Some(i) = args.iter().position(|a| a.as_str() == Some(flag)) {
+        let n = if args.get(i + 1).and_then(|x| x.as_str()).map(|x| !x.starts_with("--")).unwrap_or(false) { 2 } else { 1 };
+        args.drain(i..i + n);
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    host: String,
+    port: u16,
+    api_key: String,
+    last_profile: String,
+    autostart_server: bool,
+    /// chosen context size per profile id
+    contexts: HashMap<String, u64>,
+    /// active engine version (see update.rs), "" = the original build
+    engine: String,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { host: "127.0.0.1".into(), port: 1234, api_key: String::new(), last_profile: String::new(), autostart_server: false, contexts: HashMap::new(), engine: String::new() }
+    }
+}
+
+// ---------------------------------------------------------------- run config / context
+
+const CTX_FLAGS: [&str; 2] = ["--max-context", "--max-ctx"];
+
+/// Path of the run config a profile passes to server.py (--config <path>).
+fn config_path(p: &Profile) -> Option<String> {
+    p.args.iter().position(|a| a == "--config").and_then(|i| p.args.get(i + 1)).cloned()
+}
+
+fn read_config(p: &Profile) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(config_path(p)?).ok()?).ok()
+}
+
+fn arg_value(args: &[Value], flag: &str) -> Option<String> {
+    let i = args.iter().position(|a| a.as_str() == Some(flag))?;
+    args.get(i + 1).and_then(|v| v.as_str()).map(String::from)
+}
+
+/// The profile's context block, completed from the run config where it is missing or partial.
+fn resolve_context(p: &Profile, cfg: Option<&Value>) -> Context {
+    let args: Vec<Value> = cfg.and_then(|c| c["args"].as_array().cloned()).unwrap_or_default();
+    let found = CTX_FLAGS.iter().find_map(|f| arg_value(&args, f).map(|v| (f.to_string(), v.parse::<u64>().unwrap_or(0))));
+    let exe = cfg.and_then(|c| c["exe"].as_str()).unwrap_or("").to_lowercase();
+    let guessed_arg = if exe.contains("q4-lite") { "--max-ctx" } else { "--max-context" };
+    let mut c = p.context.clone().unwrap_or_default();
+    if c.arg.is_empty() {
+        c.arg = found.as_ref().map(|f| f.0.clone()).unwrap_or_else(|| guessed_arg.into());
+    }
+    if c.default == 0 {
+        c.default = found.as_ref().map(|f| f.1).filter(|v| *v > 0).unwrap_or(32768);
+    }
+    if c.choices.is_empty() {
+        c.choices = vec![c.default];
+    }
+    if !c.choices.contains(&c.default) {
+        c.choices.push(c.default);
+    }
+    c.choices.sort_unstable();
+    c.choices.dedup();
+    c
+}
+
+/// Sets `flag value` (or a bare `flag` when value is None) in an argument list: replaced in place when
+/// present, appended otherwise, never duplicated.
+fn set_arg(args: &mut Vec<Value>, flag: &str, value: Option<&str>) {
+    match args.iter().position(|a| a.as_str() == Some(flag)) {
+        Some(i) => {
+            if let Some(v) = value {
+                let has_value = args.get(i + 1).and_then(|x| x.as_str()).map(|x| !x.starts_with("--")).unwrap_or(false);
+                if has_value {
+                    args[i + 1] = Value::from(v);
+                } else {
+                    args.insert(i + 1, Value::from(v));
+                }
+            }
+        }
+        None => {
+            args.push(Value::from(flag));
+            if let Some(v) = value {
+                args.push(Value::from(v));
+            }
+        }
+    }
+}
+
+/// Splits ["--a", "1", "--b", "--c", "x"] into (flag, value) pairs.
+fn arg_pairs(extra: &[String]) -> Vec<(String, Option<String>)> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < extra.len() {
+        let f = extra[i].clone();
+        let v = extra.get(i + 1).filter(|x| !x.starts_with("--")).cloned();
+        i += if v.is_some() { 2 } else { 1 };
+        out.push((f, v));
+    }
+    out
+}
+
+/// A copy of the run config with the context set to `size` and the size's extras applied.
+fn derive_config(orig: &Value, ctx: &Context, size: u64) -> Value {
+    let mut cfg = orig.clone();
+    let size_s = size.to_string();
+    let extra = ctx.extra_args.get(&size_s).map(|v| arg_pairs(v)).unwrap_or_default();
+    for key in ["args", "args_written"] {
+        let Some(args) = cfg.get_mut(key).and_then(|a| a.as_array_mut()) else { continue };
+        // the other engine's context flag never belongs here
+        for f in CTX_FLAGS.iter().filter(|f| **f != ctx.arg) {
+            remove_arg(args, f);
+        }
+        for f in ctx.remove_args.get(&size_s).into_iter().flatten() {
+            remove_arg(args, f);
+        }
+        set_arg(args, &ctx.arg, Some(&size_s));
+        if key == "args" {
+            for (f, v) in &extra {
+                set_arg(args, f, v.as_deref());
+            }
+        }
+    }
+    if let Some(env) = ctx.extra_env.get(&size_s) {
+        if !cfg["env"].is_object() {
+            cfg["env"] = json!({});
+        }
+        for (k, v) in env {
+            cfg["env"][k] = Value::from(v.as_str());
+        }
+    }
+    cfg
+}
+
+/// Writes runtime\<id>-<size>.json and returns the profile with --config pointing at it. `engine` is the
+/// folder of an updated Strata; None, or no build of this profile's engine in it, keeps the original one.
+fn prepare_run(base: &Path, p: &Profile, size: u64, engine: Option<&Path>) -> Result<Profile, String> {
+    let orig = read_config(p).ok_or_else(|| format!("config non leggibile: {}", config_path(p).unwrap_or_default()))?;
+    let ctx = resolve_context(p, Some(&orig));
+    if !ctx.choices.contains(&size) {
+        return Err(format!("contesto {size} non previsto per {}", p.id));
+    }
+    let dir = base.join("runtime");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}-{}.json", p.id, size));
+    let mut run = p.clone();
+    let mut cfg = derive_config(&orig, &ctx, size);
+    if let Some(d) = engine {
+        update::retarget(&mut cfg, &mut run, d);
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let i = run.args.iter().position(|a| a == "--config").ok_or("il profilo non ha --config")?;
+    run.args[i + 1] = path.to_string_lossy().to_string();
+    Ok(run)
+}
+
+/// Paths a profile needs that are not on disk.
+fn missing_paths(p: &Profile, cfg: Option<&Value>) -> Vec<String> {
+    let mut want: Vec<String> = vec![p.exe.clone(), p.cwd.clone()];
+    want.extend(config_path(p));
+    if let Some(c) = cfg {
+        want.extend(c["exe"].as_str().map(String::from));
+        for a in c["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str()) {
+            if a.len() > 3 && a.as_bytes()[1] == b':' && (a.contains('\\') || a.contains('/')) {
+                want.push(a.to_string());
+            }
+        }
+    }
+    // "component:strata-engine": the engine package Strata keeps for this PC, not a path
+    let mut out: Vec<String> = want.into_iter().filter(|w| !w.starts_with("component:") && !Path::new(w).exists()).collect();
+    out.dedup();
+    out
+}
+
+#[derive(Default, Clone, Serialize)]
+struct Stats {
+    prompt_tokens: u64,
+    prompt_reused: u64,
+    prefill_ms: f64,
+    prefill_tps: f64,
+    gen_tokens: u64,
+    decode_tps: f64,
+    drafts: String,
+    cache_hit_pct: f64,
+    expert_slots: u64,
+    expert_total: u64,
+    expert_vram_gib: f64,
+    vram_free_loaded_mib: u64,
+    live_tps: f64,
+    #[serde(skip)]
+    live_at: Option<Instant>,
+    tps_hist: VecDeque<f64>,
+}
+
+#[derive(Default, Clone, Serialize)]
+struct Mon {
+    gpu_name: String,
+    vram_used: u64,
+    vram_total: u64,
+    gpu_util: u64,
+    gpu_temp: u64,
+    gpu_power: f64,
+    cpu: f32,
+    ram_used: u64,
+    ram_total: u64,
+    proc_ram: u64,
+}
+
+struct Model {
+    child: Option<Child>,
+    pid: u32,
+    profile: Option<Profile>,
+    status: &'static str, // off | loading | ready | error
+    since: Instant,
+    error: String,
+    gen: u64,
+    ctx: u64,
+}
+
+struct Logs {
+    lines: VecDeque<(u64, String)>,
+    next: u64,
+}
+
+#[derive(Default)]
+struct Gw {
+    handle: Option<tauri::async_runtime::JoinHandle<()>>,
+    addr: String,
+    error: String,
+    reqlog: VecDeque<String>,
+}
+
+struct App {
+    base: PathBuf,
+    settings: Mutex<Settings>,
+    model: Mutex<Model>,
+    logs: Mutex<Logs>,
+    stats: Mutex<Stats>,
+    mon: Mutex<Mon>,
+    gw: Mutex<Gw>,
+    sys: Mutex<sysinfo::System>,
+    http: reqwest::Client,
+    upd: Mutex<update::Upd>,
+}
+type S = Arc<App>;
+
+// ---------------------------------------------------------------- helpers
+
+fn base_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            if d.join("profiles.json").exists() {
+                return d.to_path_buf();
+            }
+        }
+    }
+    // the setup of this PC goes with its tuned clone
+    if machine::stock().is_some() && Path::new(DEFAULT_BASE).join("profiles.json").exists() {
+        return PathBuf::from(DEFAULT_BASE);
+    }
+    // another PC: the app's own folder, with no profiles until "Questo PC" makes one
+    let d = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("StrataDesk");
+    let _ = std::fs::create_dir_all(&d);
+    if !d.join("profiles.json").exists() {
+        let _ = std::fs::write(d.join("profiles.json"), "{\"profiles\": []}\n");
+    }
+    d
+}
+
+fn load_profiles(base: &Path) -> Vec<Profile> {
+    let txt = std::fs::read_to_string(base.join("profiles.json")).unwrap_or_default();
+    serde_json::from_str::<Value>(&txt)
+        .ok()
+        .and_then(|v| serde_json::from_value(v["profiles"].clone()).ok())
+        .unwrap_or_default()
+}
+
+fn hidden(cmd: &str) -> Command {
+    let mut c = Command::new(cmd);
+    c.creation_flags(NO_WINDOW).stdin(Stdio::null());
+    c
+}
+
+fn kill_tree(pid: u32) {
+    let _ = hidden("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+fn port_free(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// LISTENING sockets in `netstat -ano` output as (port, pid). Matches on the foreign address, which is
+/// always port 0 for a listener, because the state column is translated by Windows.
+fn parse_listeners(netstat: &str) -> Vec<(u16, u32)> {
+    let mut out: Vec<(u16, u32)> = netstat
+        .lines()
+        .filter_map(|l| {
+            let v: Vec<&str> = l.split_whitespace().collect();
+            if v.len() < 5 || v[0] != "TCP" || !v[2].ends_with(":0") {
+                return None;
+            }
+            Some((v[1].rsplit(':').next()?.parse().ok()?, v.last()?.parse().ok()?))
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup(); // the same socket shows up for IPv4 and IPv6
+    out
+}
+
+fn is_server_py(cmd: &[String]) -> bool {
+    cmd.iter().any(|a| Path::new(a).file_name().is_some_and(|f| f.eq_ignore_ascii_case("server.py"))) && cmd.iter().any(|a| a == "--config")
+}
+
+/// True for a model server this program launched, now or in an earlier run: only prepare_run() passes a
+/// --config that lives in <base>\runtime. The .bat launchers use the configs in strata-tuned\terminal.
+fn is_desk_model(cmd: &[String], base: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+    let cfg = cmd.iter().position(|a| a == "--config").and_then(|i| cmd.get(i + 1));
+    is_server_py(cmd) && cfg.and_then(|c| Path::new(c).parent()).is_some_and(|d| norm(d) == norm(&base.join("runtime")))
+}
+
+/// `root` and all its descendants.
+fn proc_tree(procs: &HashMap<sysinfo::Pid, sysinfo::Process>, root: u32) -> HashSet<u32> {
+    let mut tree = HashSet::from([root]);
+    // children appear after parents in no guaranteed order: iterate to a fixpoint
+    loop {
+        let before = tree.len();
+        for (p, pr) in procs {
+            if pr.parent().is_some_and(|x| tree.contains(&x.as_u32())) {
+                tree.insert(p.as_u32());
+            }
+        }
+        if tree.len() == before {
+            return tree;
+        }
+    }
+}
+
+/// GET /health on the engine port: Some(true) once the model is loaded.
+fn probe_loaded(port: u16) -> Option<bool> {
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.write_all(b"GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").ok()?;
+    let mut buf = String::new();
+    let _ = s.read_to_string(&mut buf);
+    if !buf.starts_with("HTTP/1.") {
+        return None;
+    }
+    let b = buf.replace(' ', "");
+    Some(b.contains("\"loaded\":true") || (buf.contains(" 200 ") && !b.contains("\"loaded\"")))
+}
+
+fn now_hms() -> String {
+    chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+// ---------------------------------------------------------------- log parsing
+
+static RE_PROMPT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"prompt (\d+) tokens = (\d+) reused \+ \d+ read in (\d+) ms \(([\d.]+) tok/s\), (\d+) generated in \d+ ms \(([\d.]+) tok/s\)(?:, drafts accepted (\d+ of \d+))?").unwrap()
+});
+static RE_HIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"decode expert cache hit rate: ([\d.]+)%").unwrap());
+static RE_DONE_HIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"done: (\d+) tokens in .*?\(([\d.]+) tok/s\)(?:.*expert cache ([\d.]+)% hit)?").unwrap());
+static RE_SLOTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"expert cache (\d+) slots, ([\d.]+) GiB of VRAM").unwrap());
+static RE_FILL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"expert cache \((\d+) experts, ([\d.]+) GiB of VRAM\)").unwrap());
+static RE_Q4L: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"experts: (\d+) in VRAM \(([\d.]+) GiB\), (\d+) in pinned host memory").unwrap());
+static RE_READ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"reading the prompt: [\d,]+ of ([\d,]+) tokens").unwrap());
+static RE_TOTAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+) ranked pairs").unwrap());
+static RE_FREE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+) MiB of VRAM free with everything loaded").unwrap());
+static RE_LIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"answering: (\d+) of max \d+ tokens, ([\d.]+) tok/s").unwrap());
+
+fn parse_line(st: &mut Stats, l: &str) {
+    let f = |s: &str| s.parse::<f64>().unwrap_or(0.0);
+    let u = |s: &str| s.parse::<u64>().unwrap_or(0);
+    if let Some(c) = RE_PROMPT.captures(l) {
+        st.prompt_tokens = u(&c[1]);
+        st.prompt_reused = u(&c[2]);
+        st.prefill_ms = f(&c[3]);
+        st.prefill_tps = f(&c[4]);
+        st.gen_tokens = u(&c[5]);
+        st.decode_tps = f(&c[6]);
+        st.drafts = c.get(7).map(|m| m.as_str().to_string()).unwrap_or_default();
+    } else if let Some(c) = RE_LIVE.captures(l) {
+        st.live_tps = f(&c[2]);
+        st.live_at = Some(Instant::now());
+    } else if let Some(c) = RE_DONE_HIT.captures(l) {
+        st.gen_tokens = u(&c[1]);
+        st.decode_tps = f(&c[2]);
+        if let Some(h) = c.get(3) {
+            st.cache_hit_pct = f(h.as_str());
+        }
+    } else if let Some(c) = RE_READ.captures(l) {
+        st.prompt_tokens = u(&c[1].replace(',', ""));
+    } else if let Some(c) = RE_Q4L.captures(l) {
+        st.expert_slots = u(&c[1]);
+        st.expert_vram_gib = f(&c[2]);
+        st.expert_total = u(&c[1]) + u(&c[3]);
+    } else if let Some(c) = RE_HIT.captures(l) {
+        st.cache_hit_pct = f(&c[1]);
+    } else if let Some(c) = RE_SLOTS.captures(l).or_else(|| RE_FILL.captures(l)) {
+        st.expert_slots = u(&c[1]);
+        st.expert_vram_gib = f(&c[2]);
+    } else if let Some(c) = RE_FREE.captures(l) {
+        st.vram_free_loaded_mib = u(&c[1]);
+    } else if let Some(c) = RE_TOTAL.captures(l) {
+        st.expert_total = u(&c[1]);
+    }
+}
+
+fn push_log(s: &App, line: String) {
+    let line = line.trim_end().to_string();
+    if line.is_empty() {
+        return;
+    }
+    parse_line(&mut s.stats.lock().unwrap(), &line);
+    let mut lg = s.logs.lock().unwrap();
+    let n = lg.next;
+    lg.next += 1;
+    lg.lines.push_back((n, line));
+    if lg.lines.len() > LOG_CAP {
+        lg.lines.pop_front();
+    }
+}
+
+fn pipe_reader(s: S, r: impl Read + Send + 'static) {
+    std::thread::spawn(move || {
+        let mut br = BufReader::new(r);
+        let mut buf = Vec::new();
+        while br.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
+            for part in String::from_utf8_lossy(&buf).split('\r') {
+                push_log(&s, part.to_string());
+            }
+            buf.clear();
+        }
+    });
+}
+
+/// Follows the engine log file (the engine writes its detailed lines there, not on stdout).
+fn tail_file(s: S, path: String, gen: u64) {
+    if path.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let head = |p: &str| -> Vec<u8> {
+            let mut b = vec![0u8; 256];
+            std::fs::File::open(p).and_then(|mut f| f.read(&mut b)).map(|n| b[..n].to_vec()).unwrap_or_default()
+        };
+        let start_head = head(&path);
+        let mut pos = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mut reset_done = false;
+        let mut carry = String::new();
+        while s.model.lock().unwrap().gen == gen {
+            std::thread::sleep(Duration::from_millis(300));
+            let Ok(mut f) = std::fs::File::open(&path) else { continue };
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            // file rewritten for this run: start from its beginning
+            if len < pos || (!reset_done && head(&path) != start_head) {
+                pos = 0;
+                reset_done = true;
+            }
+            if len == pos {
+                continue;
+            }
+            let mut buf = Vec::new();
+            if f.seek(SeekFrom::Start(pos)).is_ok() && f.take(4 << 20).read_to_end(&mut buf).is_ok() {
+                pos += buf.len() as u64;
+                carry.push_str(&String::from_utf8_lossy(&buf));
+                while let Some(i) = carry.find('\n') {
+                    let line: String = carry.drain(..=i).collect();
+                    push_log(&s, format!("[engine] {}", line.trim_end_matches(['\r', '\n'])));
+                }
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------- model lifecycle
+
+fn stop_model_inner(s: &App) {
+    let (child, port) = {
+        let mut m = s.model.lock().unwrap();
+        m.gen += 1;
+        m.status = "off";
+        m.error.clear();
+        m.since = Instant::now();
+        let port = m.profile.as_ref().map(|p| p.port);
+        (m.child.take(), port)
+    };
+    if let Some(mut c) = child {
+        push_log(s, format!("[desk] stop: taskkill /T pid {}", c.id()));
+        kill_tree(c.id());
+        let _ = c.wait();
+        if let Some(p) = port {
+            let t = Instant::now();
+            while !port_free(p) && t.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    s.model.lock().unwrap().pid = 0;
+}
+
+fn set_error(s: &App, gen: u64, msg: String) {
+    let mut m = s.model.lock().unwrap();
+    if m.gen == gen {
+        m.status = "error";
+        m.error = msg.clone();
+    }
+    drop(m);
+    push_log(s, format!("[desk] errore: {msg}"));
+}
+
+fn load_model_blocking(s: S, p: Profile, ctx: u64) {
+    stop_model_inner(&s);
+    let gen = {
+        let mut m = s.model.lock().unwrap();
+        m.profile = Some(p.clone());
+        m.ctx = ctx;
+        m.status = "loading";
+        m.since = Instant::now();
+        m.error.clear();
+        m.gen
+    };
+    *s.stats.lock().unwrap() = Stats::default();
+    {
+        let mut st = s.settings.lock().unwrap();
+        st.last_profile = p.id.clone();
+        save_settings_file(&s.base, &st);
+    }
+    if !port_free(p.port) {
+        let who = check_ports_inner(&s).into_iter().find(|u| u.port == p.port && u.pid != 0);
+        let who = who.map(|u| format!("{} (pid {}): {}", u.name, u.pid, u.kind)).unwrap_or_else(|| "un altro processo".into());
+        return set_error(&s, gen, format!("porta {} già occupata da {who}", p.port));
+    }
+    push_log(&s, format!("[desk] avvio {}: {} {}", p.name, p.exe, p.args.join(" ")));
+    let mut cmd = hidden(&p.exe);
+    cmd.args(&p.args).current_dir(&p.cwd).envs(&p.env).env("PYTHONUNBUFFERED", "1").env("STRATA_PRESET_DIR", machine::preset_dir(&s.base)).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return set_error(&s, gen, format!("avvio fallito: {e}")),
+    };
+    let pid = child.id();
+    if let Some(o) = child.stdout.take() {
+        pipe_reader(s.clone(), o);
+    }
+    if let Some(e) = child.stderr.take() {
+        pipe_reader(s.clone(), e);
+    }
+    {
+        let mut m = s.model.lock().unwrap();
+        if m.gen != gen {
+            drop(m);
+            kill_tree(pid);
+            return;
+        }
+        m.child = Some(child);
+        m.pid = pid;
+    }
+    tail_file(s.clone(), p.log.clone(), gen);
+
+    // wait for readiness, then keep watching the process
+    let t0 = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(1000));
+        let exited = {
+            let mut m = s.model.lock().unwrap();
+            if m.gen != gen {
+                return;
+            }
+            m.child.as_mut().and_then(|c| c.try_wait().ok().flatten())
+        };
+        if let Some(code) = exited {
+            s.model.lock().unwrap().child = None;
+            return set_error(&s, gen, format!("il processo del modello è terminato ({code})"));
+        }
+        let status = s.model.lock().unwrap().status;
+        if status == "loading" {
+            if probe_loaded(p.port) == Some(true) {
+                let mut m = s.model.lock().unwrap();
+                if m.gen == gen {
+                    m.status = "ready";
+                    let secs = t0.elapsed().as_secs_f64();
+                    drop(m);
+                    push_log(&s, format!("[desk] pronto in {secs:.1} s"));
+                }
+            } else if t0.elapsed() > Duration::from_secs(900) {
+                return set_error(&s, gen, "timeout: il modello non risponde dopo 15 minuti".into());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- monitor
+
+fn monitor_loop(s: S) {
+    std::thread::spawn(move || loop {
+        let t = Instant::now();
+        let mut gpu = (String::new(), 0, 0, 0, 0, 0.0);
+        if let Ok(o) = hidden("nvidia-smi")
+            .args(["--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw", "--format=csv,noheader,nounits"])
+            .stderr(Stdio::null())
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let v: Vec<&str> = txt.lines().next().unwrap_or("").split(',').map(|x| x.trim()).collect();
+            if v.len() >= 6 {
+                let u = |x: &str| x.parse::<f64>().unwrap_or(0.0) as u64;
+                gpu = (v[0].to_string(), u(v[1]), u(v[2]), u(v[3]), u(v[4]), v[5].parse().unwrap_or(0.0));
+            }
+        }
+        let pid = s.model.lock().unwrap().pid;
+        let (cpu, ru, rt, pr) = {
+            let mut sys = s.sys.lock().unwrap();
+            sys.refresh_cpu_usage();
+            sys.refresh_memory();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            let mut pr = 0;
+            if pid != 0 {
+                let procs = sys.processes();
+                let tree = proc_tree(procs, pid);
+                pr = procs.iter().filter(|(p, _)| tree.contains(&p.as_u32())).map(|(_, p)| p.memory()).sum();
+            }
+            (sys.global_cpu_usage(), sys.used_memory(), sys.total_memory(), pr)
+        };
+        *s.mon.lock().unwrap() = Mon {
+            gpu_name: gpu.0, vram_used: gpu.1, vram_total: gpu.2, gpu_util: gpu.3, gpu_temp: gpu.4, gpu_power: gpu.5,
+            cpu, ram_used: ru, ram_total: rt, proc_ram: pr,
+        };
+        {
+            let mut st = s.stats.lock().unwrap();
+            let v = match st.live_at {
+                Some(at) if at.elapsed() < Duration::from_millis(2500) => st.live_tps,
+                _ => 0.0,
+            };
+            st.tps_hist.push_back(v);
+            if st.tps_hist.len() > 120 {
+                st.tps_hist.pop_front();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1000).saturating_sub(t.elapsed()));
+    });
+}
+
+// ---------------------------------------------------------------- settings
+
+fn save_settings_file(base: &Path, st: &Settings) {
+    let _ = std::fs::write(base.join("settings.json"), serde_json::to_string_pretty(st).unwrap());
+}
+
+// ---------------------------------------------------------------- gateway
+
+fn json_resp(code: StatusCode, v: Value) -> Response {
+    let mut r = Response::new(Body::from(v.to_string()));
+    *r.status_mut() = code;
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    r
+}
+
+fn gw_log(s: &App, line: String) {
+    let mut g = s.gw.lock().unwrap();
+    g.reqlog.push_back(format!("{} {}", now_hms(), line));
+    if g.reqlog.len() > 200 {
+        g.reqlog.pop_front();
+    }
+}
+
+static RE_PPS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""predicted_per_second"\s*:\s*([\d.]+)"#).unwrap());
+static RE_USAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""completion_tokens"\s*:\s*(\d+)"#).unwrap());
+
+struct Acc {
+    t0: Instant,
+    first: Option<Instant>,
+    deltas: u64,
+    usage: Option<u64>,
+    server_tps: Option<f64>,
+    tail: String,
+}
+impl Acc {
+    fn scan(&mut self, b: &[u8]) {
+        let txt = format!("{}{}", self.tail, String::from_utf8_lossy(b));
+        // keep-alive comments arrive before prefill ends: the clock starts with the first real chunk
+        if self.first.is_none() && (txt.contains("\"choices\"") || txt.contains("\"delta\"") || txt.contains("\"content\"")) {
+            self.first = Some(Instant::now());
+        }
+        if let Some(c) = RE_PPS.captures_iter(&txt).last() {
+            self.server_tps = c[1].parse().ok();
+        }
+        self.deltas += txt.matches("\"delta\"").count() as u64 - self.tail.matches("\"delta\"").count() as u64;
+        if let Some(c) = RE_USAGE.captures_iter(&txt).last() {
+            self.usage = c[1].parse().ok();
+        }
+        let cut = txt.len().saturating_sub(64);
+        let cut = (cut..txt.len()).find(|i| txt.is_char_boundary(*i)).unwrap_or(txt.len());
+        self.tail = txt[cut..].to_string();
+    }
+    fn summary(&self) -> String {
+        let total = self.t0.elapsed().as_secs_f64();
+        let toks = self.usage.unwrap_or(self.deltas);
+        let gen_s = self.first.map(|f| f.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let ttft = self.first.map(|f| (f - self.t0).as_secs_f64()).unwrap_or(0.0);
+        let tps = self.server_tps.unwrap_or(if gen_s > 0.05 { toks as f64 / gen_s } else { 0.0 });
+        format!("{toks} tok, {tps:.1} tok/s, ttft {ttft:.2}s, {total:.1}s")
+    }
+}
+
+async fn gw_handler(State(s): State<S>, req: Request) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
+    let key = s.settings.lock().unwrap().api_key.clone();
+    if !key.is_empty() {
+        let h = req.headers();
+        let auth = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let xk = h.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("");
+        if auth != format!("Bearer {key}") && xk != key {
+            gw_log(&s, format!("{peer} {method} {path} 401 (api key errata o mancante)"));
+            return json_resp(StatusCode::UNAUTHORIZED, json!({"error": {"message": "invalid or missing API key", "type": "invalid_request_error", "code": "invalid_api_key"}}));
+        }
+    }
+    if !path.starts_with("/v1/") {
+        return json_resp(StatusCode::NOT_FOUND, json!({"error": {"message": "only /v1/* is served"}}));
+    }
+    if path == "/v1/models" || path.starts_with("/v1/models?") {
+        return json_resp(StatusCode::OK, models_list(&s));
+    }
+    let ct = req.headers().get(header::CONTENT_TYPE).cloned();
+    let accept = req.headers().get(header::ACCEPT).cloned();
+    let body = match axum::body::to_bytes(req.into_body(), 512 << 20).await {
+        Ok(b) => b,
+        Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": {"message": e.to_string()}})),
+    };
+    // auto-switch: a known "model" name (profile id or alias) loads that profile first
+    if method == axum::http::Method::POST {
+        let want = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string));
+        if let Some(id) = want.as_deref().and_then(|w| profile_for_model(&s.base, w)) {
+            if let Err(e) = ensure_profile(&s, &id).await {
+                gw_log(&s, format!("{peer} {method} {path} 503 (cambio modello a {id}: {e})"));
+                return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": {"message": format!("Strata Desk: {e}")}}));
+            }
+        }
+    }
+    let (port, ready) = {
+        let m = s.model.lock().unwrap();
+        (m.profile.as_ref().map(|p| p.port).unwrap_or(0), m.status == "ready")
+    };
+    if !ready {
+        gw_log(&s, format!("{peer} {method} {path} 503 (nessun modello pronto)"));
+        return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": {"message": "no model loaded in Strata Desk"}}));
+    }
+    let mut rb = s.http.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).body(body);
+    if let Some(c) = ct {
+        rb = rb.header(header::CONTENT_TYPE, c);
+    }
+    if let Some(a) = accept {
+        rb = rb.header(header::ACCEPT, a);
+    }
+    let acc = Arc::new(Mutex::new(Acc { t0: Instant::now(), first: None, deltas: 0, usage: None, server_tps: None, tail: String::new() }));
+    match rb.send().await {
+        Err(e) => {
+            gw_log(&s, format!("{peer} {method} {path} 502 {e}"));
+            json_resp(StatusCode::BAD_GATEWAY, json!({"error": {"message": format!("upstream: {e}")}}))
+        }
+        Ok(r) => {
+            let status = r.status();
+            let rct = r.headers().get(header::CONTENT_TYPE).cloned();
+            let a1 = acc.clone();
+            let s2 = s.clone();
+            let label = format!("{peer} {method} {path} {}", status.as_u16());
+            let counted = path.contains("/completions") || path.contains("/messages") || path.contains("/responses");
+            let stream = r
+                .bytes_stream()
+                .inspect(move |c| {
+                    if let Ok(b) = c {
+                        a1.lock().unwrap().scan(b);
+                    }
+                })
+                .chain(futures_util::stream::once(async move {
+                    let sum = if counted { format!(" — {}", acc.lock().unwrap().summary()) } else { String::new() };
+                    gw_log(&s2, format!("{label}{sum}"));
+                    Ok::<Bytes, reqwest::Error>(Bytes::new())
+                }));
+            let mut resp = Response::new(Body::from_stream(stream));
+            *resp.status_mut() = status;
+            if let Some(c) = rct {
+                resp.headers_mut().insert(header::CONTENT_TYPE, c);
+            }
+            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            resp
+        }
+    }
+}
+
+async fn gw_start(s: S) -> Result<String, String> {
+    gw_stop(&s);
+    let (host, port) = {
+        let st = s.settings.lock().unwrap();
+        (st.host.clone(), st.port)
+    };
+    let addr = format!("{host}:{port}");
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = format!("impossibile aprire {addr}: {e}");
+            s.gw.lock().unwrap().error = msg.clone();
+            return Err(msg);
+        }
+    };
+    let app = Router::new().fallback(gw_handler).layer(tower_http::cors::CorsLayer::very_permissive()).with_state(s.clone());
+    let h = tauri::async_runtime::spawn(async move {
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+    });
+    {
+        let mut g = s.gw.lock().unwrap();
+        g.handle = Some(h);
+        g.addr = addr.clone();
+        g.error.clear();
+    }
+    gw_log(&s, format!("gateway avviato su http://{addr}/v1"));
+    Ok(addr)
+}
+
+fn gw_stop(s: &App) {
+    let mut g = s.gw.lock().unwrap();
+    if let Some(h) = g.handle.take() {
+        h.abort();
+        let a = g.addr.clone();
+        drop(g);
+        gw_log(s, format!("gateway fermato ({a})"));
+    }
+}
+
+// ---------------------------------------------------------------- commands
+
+#[tauri::command]
+fn get_state(s: tauri::State<'_, S>, since: u64) -> Value {
+    let (status, pid, prof, elapsed, error, ctx) = {
+        let m = s.model.lock().unwrap();
+        (m.status, m.pid, m.profile.clone(), m.since.elapsed().as_secs_f64(), m.error.clone(), m.ctx)
+    };
+    let logs: Vec<(u64, String)> = s.logs.lock().unwrap().lines.iter().filter(|(n, _)| *n >= since).cloned().collect();
+    let next = s.logs.lock().unwrap().next;
+    let g = s.gw.lock().unwrap();
+    json!({
+        "status": status, "pid": pid, "elapsed": elapsed, "error": error,
+        "profile": prof.as_ref().map(|p| json!({"id": p.id, "name": p.name, "port": p.port, "expected_tps": p.expected_tps, "ctx": ctx})),
+        "mon": *s.mon.lock().unwrap(),
+        "stats": *s.stats.lock().unwrap(),
+        "logs": logs, "next": next,
+        "gw": {"running": g.handle.is_some(), "addr": g.addr, "error": g.error, "reqlog": g.reqlog.iter().rev().take(60).collect::<Vec<_>>()},
+        "settings": *s.settings.lock().unwrap(),
+        "upd": update::status(&s),
+    })
+}
+
+/// Profiles are re-read from disk each time, so edits made by other tools show up without a restart.
+#[tauri::command]
+fn list_profiles(s: tauri::State<'_, S>) -> Vec<Value> {
+    let chosen = s.settings.lock().unwrap().contexts.clone();
+    load_profiles(&s.base)
+        .into_iter()
+        .map(|p| {
+            let cfg = read_config(&p);
+            let ctx = resolve_context(&p, cfg.as_ref());
+            let sel = chosen.get(&p.id).copied().filter(|c| ctx.choices.contains(c)).unwrap_or(ctx.default);
+            let missing = missing_paths(&p, cfg.as_ref());
+            let mut v = serde_json::to_value(&p).unwrap();
+            v["context"] = serde_json::to_value(&ctx).unwrap();
+            v["selected_ctx"] = json!(sel);
+            v["group"] = json!(if p.id.starts_with("unc-") { "uncensored" } else { "original" });
+            v["missing"] = json!(missing);
+            v["config_ok"] = json!(cfg.is_some());
+            v
+        })
+        .collect()
+}
+
+fn remember_ctx(s: &App, id: &str, ctx: u64) {
+    let mut st = s.settings.lock().unwrap();
+    st.contexts.insert(id.to_string(), ctx);
+    save_settings_file(&s.base, &st);
+}
+
+#[tauri::command]
+fn set_context(s: tauri::State<'_, S>, id: String, ctx: u64) {
+    remember_ctx(&s, &id, ctx);
+}
+
+#[tauri::command]
+fn load_model(s: tauri::State<'_, S>, id: String, ctx: Option<u64>) -> Result<u64, String> {
+    start_profile(s.inner(), &id, ctx)
+}
+
+/// Shared by the UI (load_model) and the gateway auto-switch: same context and engine choice.
+fn start_profile(s: &S, id: &str, ctx: Option<u64>) -> Result<u64, String> {
+    let p = load_profiles(&s.base).into_iter().find(|p| p.id == id).ok_or("profilo sconosciuto")?;
+    let c = resolve_context(&p, read_config(&p).as_ref());
+    let size = ctx.or_else(|| s.settings.lock().unwrap().contexts.get(id).copied()).filter(|x| c.choices.contains(x)).unwrap_or(c.default);
+    if update::benching(s) {
+        return Err("confronto A/B in corso: attendi la fine o annullalo dalla scheda Aggiornamenti".into());
+    }
+    let engine = s.settings.lock().unwrap().engine.clone();
+    let run = prepare_run(&s.base, &p, size, update::engine_dir(&engine).as_deref())?;
+    remember_ctx(s, id, size);
+    let s = s.clone();
+    std::thread::spawn(move || load_model_blocking(s, run, size));
+    Ok(size)
+}
+
+/// Profile a client asks for by name: profile id or one of its aliases (case-insensitive,
+/// an optional "provider/" prefix is ignored). None = unknown name, keep the loaded model.
+fn profile_for_model(base: &Path, model: &str) -> Option<String> {
+    let m = model.trim();
+    let m = m.rsplit('/').next().unwrap_or(m).to_ascii_lowercase();
+    if m.is_empty() {
+        return None;
+    }
+    load_profiles(base)
+        .into_iter()
+        .find(|p| p.id.to_ascii_lowercase() == m || p.aliases.iter().any(|a| a.to_ascii_lowercase() == m))
+        .map(|p| p.id)
+}
+
+/// /v1/models of the gateway: every profile (id and aliases) can be asked for, loaded or not.
+fn models_list(s: &App) -> Value {
+    let loaded = {
+        let m = s.model.lock().unwrap();
+        if m.status == "ready" { m.profile.as_ref().map(|p| p.id.clone()) } else { None }
+    };
+    let mut data = Vec::new();
+    for p in load_profiles(&s.base) {
+        let is_loaded = loaded.as_deref() == Some(p.id.as_str());
+        for name in std::iter::once(&p.id).chain(p.aliases.iter()) {
+            data.push(json!({"id": name, "object": "model", "created": 0, "owned_by": "strata-desk", "profile": p.id, "name": p.name, "loaded": is_loaded}));
+        }
+    }
+    json!({"object": "list", "data": data})
+}
+
+static SWITCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct SwitchGuard;
+impl Drop for SwitchGuard {
+    fn drop(&mut self) {
+        SWITCHING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Gateway auto-switch: make sure profile `id` is loaded and ready, loading it if another one
+/// (or none) is active. One switch at a time (SWITCHING); concurrent requests wait for it.
+async fn ensure_profile(s: &S, id: &str) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let deadline = Instant::now() + Duration::from_secs(900);
+    let mut _guard: Option<SwitchGuard> = None;
+    let mut started: Option<Instant> = None;
+    loop {
+        let (cur, status, err) = {
+            let m = s.model.lock().unwrap();
+            (m.profile.as_ref().map(|p| p.id.clone()), m.status, m.error.clone())
+        };
+        let mine = cur.as_deref() == Some(id);
+        // grace period: right after our start the old state (maybe an old error of this same profile) is still visible
+        let settled = started.map(|t| t.elapsed() > Duration::from_secs(3)).unwrap_or(false);
+        match (mine, status) {
+            (true, "ready") => return Ok(()),
+            (true, "loading") => _guard = None, // the switch is visible to everyone now
+            (true, "error") if settled => return Err(format!("caricamento di {id} fallito: {err}")),
+            _ => {
+                // another profile (or none, or an old error): start ours, unless our start is in flight
+                let in_flight = started.map(|t| t.elapsed() < Duration::from_secs(30)).unwrap_or(false);
+                if !in_flight {
+                    _guard = None;
+                    if SWITCHING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                        let g = SwitchGuard;
+                        let (s2, id2) = (s.clone(), id.to_string());
+                        tauri::async_runtime::spawn_blocking(move || start_profile(&s2, &id2, None)).await.map_err(|e| e.to_string())??;
+                        push_log(s, format!("[desk] gateway: richiesto il modello {id}, cambio profilo automatico"));
+                        _guard = Some(g);
+                        started = Some(Instant::now());
+                    }
+                }
+            }
+        }
+        if Instant::now() > deadline {
+            return Err(format!("timeout nel caricamento di {id}"));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tauri::command]
+async fn stop_model(s: tauri::State<'_, S>) -> Result<(), String> {
+    let s = s.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || stop_model_inner(&s)).await.map_err(|e| e.to_string())
+}
+
+#[derive(Serialize, Clone)]
+struct Proc {
+    pid: u32,
+    name: String,
+    kind: String,
+    vram_mib: Option<u64>,
+    ram_mib: u64,
+    closable: bool,
+}
+
+fn precheck_inner(s: &App) -> Vec<Proc> {
+    let mut vram: HashMap<u32, u64> = HashMap::new();
+    if let Ok(o) = hidden("nvidia-smi").args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]).stderr(Stdio::null()).output() {
+        for l in String::from_utf8_lossy(&o.stdout).lines() {
+            let v: Vec<&str> = l.split(',').map(|x| x.trim()).collect();
+            if v.len() == 2 {
+                if let (Ok(p), Ok(m)) = (v[0].parse(), v[1].parse()) {
+                    vram.insert(p, m);
+                }
+            }
+        }
+    }
+    let ours_root = s.model.lock().unwrap().pid;
+    let mut sys = s.sys.lock().unwrap();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let procs = sys.processes();
+    let ours = if ours_root != 0 { proc_tree(procs, ours_root) } else { HashSet::new() };
+    let mut out = vec![];
+    for (p, pr) in procs {
+        let pid = p.as_u32();
+        if pid == std::process::id() {
+            continue;
+        }
+        let name = pr.name().to_string_lossy().to_string();
+        let ln = name.to_lowercase();
+        let path = pr.exe().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let kind = if ln.starts_with("ollama") {
+            "Ollama"
+        } else if ln.contains("lm studio") || ln == "lms.exe" || path.contains("lm studio") || path.contains("lm-studio") {
+            "LM Studio"
+        } else if ln.starts_with("llama-server") || ln.starts_with("llama-cli") {
+            "llama.cpp"
+        } else if ln.starts_with("koboldcpp") || ln.contains("vllm") || ln.starts_with("text-generation") {
+            "LLM server"
+        } else if ln.starts_with("strata") && ln.ends_with(".exe") {
+            "Strata"
+        } else if vram.get(&pid).copied().unwrap_or(0) > 0 {
+            "usa VRAM"
+        } else {
+            continue;
+        };
+        let is_ours = ours.contains(&pid);
+        out.push(Proc {
+            pid,
+            name: if is_ours { format!("{name} (Strata Desk)") } else { name },
+            kind: kind.into(),
+            vram_mib: vram.get(&pid).copied(),
+            ram_mib: pr.memory() >> 20,
+            // never offer to close a Strata engine that this app did not start
+            closable: !is_ours && kind != "Strata",
+        });
+    }
+    out.sort_by(|a, b| b.ram_mib.cmp(&a.ram_mib));
+    out
+}
+
+#[tauri::command]
+async fn precheck(s: tauri::State<'_, S>) -> Result<Vec<Proc>, String> {
+    let s = s.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || precheck_inner(&s)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn kill_process(s: tauri::State<'_, S>, pid: u32) -> Result<(), String> {
+    let s = s.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let list = precheck_inner(&s);
+        match list.iter().find(|p| p.pid == pid) {
+            Some(p) if p.closable => {
+                push_log(&s, format!("[desk] chiudo {} (pid {pid}) su richiesta", p.name));
+                kill_tree(pid);
+                Ok(())
+            }
+            _ => Err("processo non chiudibile da qui".into()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize, Clone)]
+struct PortUse {
+    port: u16,
+    role: &'static str,
+    /// 0 = the port is free
+    pid: u32,
+    name: String,
+    kind: &'static str,
+    /// the model loaded right now by this window
+    active: bool,
+    closable: bool,
+}
+
+/// Who listens on the engine ports of the profiles and on the gateway port.
+fn check_ports_inner(s: &App) -> Vec<PortUse> {
+    let mut ports: Vec<(u16, &'static str)> = load_profiles(&s.base).iter().map(|p| (p.port, "motore")).collect();
+    ports.push((s.settings.lock().unwrap().port, "gateway"));
+    ports.sort_unstable();
+    ports.dedup_by_key(|p| p.0);
+
+    let netstat = hidden("netstat").arg("-ano").stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let listeners = parse_listeners(&netstat);
+    // a stale pid may have been reused by Windows: only a child still held counts as the active model
+    let root = s.model.lock().unwrap().child.as_ref().map(|c| c.id());
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+    );
+    let procs = sys.processes();
+    let ours = root.map(|r| proc_tree(procs, r)).unwrap_or_default();
+
+    let mut out = vec![];
+    for (port, role) in ports {
+        let mut free = true;
+        for &(_, pid) in listeners.iter().filter(|l| l.0 == port) {
+            free = false;
+            let pr = procs.get(&sysinfo::Pid::from_u32(pid));
+            let name = pr.map(|p| p.name().to_string_lossy().to_string()).unwrap_or_else(|| "processo di sistema".into());
+            let cmd: Vec<String> = pr.map(|p| p.cmd().iter().map(|a| a.to_string_lossy().to_string()).collect()).unwrap_or_default();
+            let active = ours.contains(&pid);
+            let (kind, closable) = if pid == std::process::id() {
+                ("gateway di Strata Desk", false)
+            } else if active {
+                ("modello attivo", true)
+            } else if is_desk_model(&cmd, &s.base) {
+                ("modello rimasto aperto da Strata Desk", true)
+            } else if name.eq_ignore_ascii_case("StrataDesk.exe") {
+                ("altra finestra di Strata Desk", false)
+            } else if is_server_py(&cmd) {
+                ("Strata avviato fuori dal programma", false)
+            } else {
+                ("processo estraneo", false)
+            };
+            out.push(PortUse { port, role, pid, name, kind, active, closable });
+        }
+        if free {
+            out.push(PortUse { port, role, pid: 0, name: String::new(), kind: "libera", active: false, closable: false });
+        }
+    }
+    out
+}
+
+#[tauri::command]
+async fn check_ports(s: tauri::State<'_, S>) -> Result<Vec<PortUse>, String> {
+    let s = s.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || check_ports_inner(&s)).await.map_err(|e| e.to_string())
+}
+
+/// Frees a port, only when its owner is a model launched by this program. The owner is looked up again
+/// here, so a stale list in the UI cannot hit another process.
+#[tauri::command]
+async fn close_port(s: tauri::State<'_, S>, port: u16, pid: u32) -> Result<(), String> {
+    let s = s.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(u) = check_ports_inner(&s).into_iter().find(|u| u.port == port && u.pid == pid && u.closable) else {
+            return Err(format!("la porta {port} non è occupata da un modello avviato da Strata Desk: non la chiudo"));
+        };
+        push_log(&s, format!("[desk] libero la porta {port}: chiudo {} (pid {pid}), {}", u.name, u.kind));
+        if u.active {
+            stop_model_inner(&s);
+        } else {
+            kill_tree(pid);
+        }
+        let t = Instant::now();
+        while !port_free(port) {
+            if t.elapsed() > Duration::from_secs(15) {
+                return Err(format!("la porta {port} risulta ancora occupata"));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_settings(s: tauri::State<'_, S>, settings: Settings) -> Result<Value, String> {
+    let s = s.inner().clone();
+    let running = s.gw.lock().unwrap().handle.is_some();
+    {
+        let mut st = s.settings.lock().unwrap();
+        let (last, engine) = (st.last_profile.clone(), st.engine.clone());
+        *st = settings;
+        st.engine = engine; // changed only by update_activate
+        if st.last_profile.is_empty() {
+            st.last_profile = last;
+        }
+        save_settings_file(&s.base, &st);
+    }
+    if running {
+        gw_start(s.clone()).await?;
+    }
+    Ok(json!({"ok": true}))
+}
+
+#[tauri::command]
+async fn server_start(s: tauri::State<'_, S>) -> Result<String, String> {
+    gw_start(s.inner().clone()).await
+}
+
+#[tauri::command]
+fn server_stop(s: tauri::State<'_, S>) {
+    gw_stop(&s);
+}
+
+#[tauri::command]
+async fn chat(s: tauri::State<'_, S>, body: Value, on_event: Channel<String>) -> Result<(), String> {
+    let s = s.inner().clone();
+    let (port, ready) = {
+        let m = s.model.lock().unwrap();
+        (m.profile.as_ref().map(|p| p.port).unwrap_or(0), m.status == "ready")
+    };
+    if !ready {
+        return Err("nessun modello pronto".into());
+    }
+    let http = s.http.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        let r = http
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !r.status().is_success() {
+            let code = r.status();
+            return Err(format!("HTTP {code}: {}", r.text().await.unwrap_or_default()));
+        }
+        let mut st = r.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new(); // bytes: a chunk can end in the middle of an accented letter
+        while let Some(c) = st.next().await {
+            buf.extend_from_slice(&c.map_err(|e| e.to_string())?);
+            while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                let line = String::from_utf8_lossy(&buf.drain(..=i).collect::<Vec<u8>>()).into_owned();
+                if let Some(d) = line.trim().strip_prefix("data:") {
+                    let _ = on_event.send(d.trim().to_string());
+                }
+            }
+        }
+        Ok(())
+    });
+    let abort = task.inner().abort_handle();
+    CHAT_ABORT.lock().unwrap().replace(abort);
+    let res = task.await;
+    CHAT_ABORT.lock().unwrap().take();
+    match res {
+        Ok(r) => r,
+        Err(_) => Err("annullato".into()),
+    }
+}
+
+static CHAT_ABORT: LazyLock<Mutex<Option<tokio::task::AbortHandle>>> = LazyLock::new(|| Mutex::new(None));
+
+#[tauri::command]
+fn chat_stop() {
+    if let Some(a) = CHAT_ABORT.lock().unwrap().take() {
+        a.abort();
+    }
+}
+
+/// Opens a link of the chat in the default browser.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !["http://", "https://", "mailto:"].iter().any(|p| url.to_ascii_lowercase().starts_with(p)) {
+        return Err("link non valido".into());
+    }
+    hidden("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Saves a file of the chat in the Downloads folder, never over an existing one; returns its path.
+#[tauri::command]
+fn save_download(app: tauri::AppHandle, name: String, text: String) -> Result<String, String> {
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    let clean: String = name.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let clean = clean.trim_matches(|c| c == '.' || c == ' ');
+    let (stem, ext) = clean.rsplit_once('.').map(|(s, e)| (s, format!(".{e}"))).unwrap_or((clean, String::new()));
+    for i in 0..1000 {
+        let path = dir.join(if i == 0 { format!("{stem}{ext}") } else { format!("{stem} ({i}){ext}") });
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => return f.write_all(text.as_bytes()).map(|_| path.to_string_lossy().into_owned()).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Err("troppi file con lo stesso nome".into())
+}
+
+#[tauri::command]
+fn lan_ips() -> Vec<String> {
+    // the local address used for outbound traffic, i.e. the LAN IP to give to other machines
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|u| {
+            u.connect("192.168.1.1:80")?;
+            u.local_addr()
+        })
+        .map(|a| vec![a.ip().to_string()])
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- main
+
+fn new_state(base: PathBuf, settings: Settings) -> S {
+    Arc::new(App {
+        base,
+        settings: Mutex::new(settings),
+        model: Mutex::new(Model { child: None, pid: 0, profile: None, status: "off", since: Instant::now(), error: String::new(), gen: 0, ctx: 0 }),
+        logs: Mutex::new(Logs { lines: VecDeque::new(), next: 0 }),
+        stats: Mutex::new(Stats::default()),
+        mon: Mutex::new(Mon::default()),
+        gw: Mutex::new(Gw::default()),
+        sys: Mutex::new(sysinfo::System::new()),
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        upd: Mutex::new(update::Upd::default()),
+    })
+}
+
+fn main() {
+    let base = base_dir();
+    let settings: Settings = std::fs::read_to_string(base.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let autostart = settings.autostart_server;
+    let state = new_state(base, settings);
+    monitor_loop(state.clone());
+    let app = tauri::Builder::default()
+        .manage(state.clone())
+        .setup(move |app| {
+            if autostart {
+                let s = app.state::<S>().inner().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = gw_start(s).await;
+                });
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state, list_profiles, set_context, load_model, stop_model, precheck, kill_process, check_ports, close_port, save_settings, server_start, server_stop, chat, chat_stop, open_url, save_download, lan_ips,
+            update::update_overview, update::update_check, update::update_build, update::update_bench, update::update_cancel, update::update_activate,
+            models::models_overview, models::models_catalog, models::models_search, models::models_inspect, models::models_plan, models::models_install, models::models_delete,
+            machine::machine_overview, machine::machine_setup, machine::machine_install, machine::machine_tune, machine::machine_tune_switch
+        ])
+        .build(tauri::generate_context!())
+        .expect("tauri app");
+    app.run(move |_, ev| {
+        if let tauri::RunEvent::Exit = ev {
+            update::cancel(&state);
+            stop_model_inner(&state);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZES: [u64; 4] = [32768, 65536, 131072, 262144];
+
+    fn count(args: &[Value], flag: &str) -> usize {
+        args.iter().filter(|a| a.as_str() == Some(flag)).count()
+    }
+
+    fn real_profiles() -> Vec<Profile> {
+        let p = load_profiles(Path::new(DEFAULT_BASE));
+        assert!(!p.is_empty(), "profiles.json not found in {DEFAULT_BASE}");
+        p
+    }
+
+    #[test]
+    fn listeners_from_netstat() {
+        let t = "  Proto  Indirizzo locale  Indirizzo esterno  Stato  PID\r\n  TCP    127.0.0.1:8080   0.0.0.0:0   LISTENING  42\r\n  TCP    [::]:8080   [::]:0   LISTENING  42\r\n  TCP    127.0.0.1:8080   127.0.0.1:5000   ESTABLISHED  42\r\n  TCP    0.0.0.0:1234   0.0.0.0:0   IN ASCOLTO  7\r\n  UDP    0.0.0.0:1234   *:*   9\r\n";
+        assert_eq!(parse_listeners(t), vec![(1234, 7), (8080, 42)]);
+    }
+
+    /// Only a server.py whose --config is in our runtime folder may be closed.
+    #[test]
+    fn only_models_launched_here_are_ours() {
+        let base = Path::new(r"C:\AI\qwen-studio");
+        let c = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(is_desk_model(&c(&["python.exe", r"serve\server.py", "--engine", "strata", "--config", r"C:\AI\qwen-studio\runtime\iq3xxs-262144.json", "--port", "8080"]), base));
+        assert!(is_desk_model(&c(&["python.exe", "serve/server.py", "--config", "c:/ai/QWEN-studio/runtime/x.json"]), base));
+        // launched from a .bat
+        assert!(!is_desk_model(&c(&["python.exe", r"serve\server.py", "--config", r"C:\AI\strata-tuned\terminal\strata.json"]), base));
+        assert!(!is_desk_model(&c(&["python.exe", r"serve\server.py", "--config", r"C:\AI\qwen-studio\runtime\..\x.json"]), base));
+        assert!(!is_desk_model(&c(&["llama-server.exe", "--config", r"C:\AI\qwen-studio\runtime\x.json"]), base));
+        assert!(!is_desk_model(&c(&["python.exe", r"serve\server.py", "--config"]), base));
+        assert!(!is_desk_model(&[], base));
+    }
+
+    /// Every real profile, every size: the right flag once with the size, the other engine's flag absent,
+    /// all other arguments kept, extras applied without duplicates.
+    #[test]
+    fn derived_config_for_every_profile_and_size() {
+        for p in real_profiles() {
+            let orig = read_config(&p).unwrap_or_else(|| panic!("{}: config not readable", p.id));
+            let mut ctx = resolve_context(&p, Some(&orig));
+            let exe = orig["exe"].as_str().unwrap().to_lowercase();
+            assert_eq!(ctx.arg, if exe.contains("q4-lite") { "--max-ctx" } else { "--max-context" }, "{}: wrong flag", p.id);
+            ctx.choices = SIZES.to_vec();
+            for size in SIZES {
+                // synthetic extras: one replacing an existing option, one new valued, one bare
+                ctx.extra_args.insert(size.to_string(), vec!["--kv".into(), "int8".into(), "--test-extra".into(), "7".into(), "--test-flag".into()]);
+                ctx.extra_env.insert(size.to_string(), HashMap::from([("STRATA_TEST_ENV".to_string(), size.to_string())]));
+                let d = derive_config(&orig, &ctx, size);
+                let args = d["args"].as_array().unwrap();
+                assert_eq!(count(args, &ctx.arg), 1, "{} {size}: flag count", p.id);
+                assert_eq!(arg_value(args, &ctx.arg).unwrap(), size.to_string(), "{} {size}", p.id);
+                let other = CTX_FLAGS.iter().find(|f| **f != ctx.arg).unwrap();
+                assert_eq!(count(args, other), 0, "{} {size}: other engine's flag", p.id);
+                assert_eq!(count(args, "--kv"), 1, "{} {size}: --kv duplicated", p.id);
+                assert_eq!(arg_value(args, "--kv").as_deref(), Some("int8"));
+                assert_eq!(arg_value(args, "--test-extra").as_deref(), Some("7"));
+                assert_eq!(count(args, "--test-flag"), 1);
+                assert_eq!(d["env"]["STRATA_TEST_ENV"], size.to_string());
+                // nothing else lost: every original option is still there
+                for a in orig["args"].as_array().unwrap().iter().filter_map(|a| a.as_str()).filter(|a| a.starts_with("--")).filter(|a| !ctx.remove_args.get(&size.to_string()).map(|r| r.iter().any(|x| x == a)).unwrap_or(false)) {
+                    assert!(count(args, a) >= 1, "{} {size}: lost {a}", p.id);
+                }
+                // args_written follows the context but gets no extras
+                if let Some(w) = d["args_written"].as_array() {
+                    if count(orig["args_written"].as_array().unwrap(), &ctx.arg) > 0 {
+                        assert_eq!(arg_value(w, &ctx.arg).unwrap(), size.to_string());
+                    }
+                    assert_eq!(count(w, "--test-flag"), 0);
+                }
+                // the original is untouched in memory too
+                assert_ne!(d, orig);
+            }
+        }
+    }
+
+    /// The real blocks: defaults match the configs, no extras set yet.
+    #[test]
+    fn real_context_defaults_match_configs() {
+        for p in real_profiles() {
+            let orig = read_config(&p).unwrap();
+            let ctx = resolve_context(&p, Some(&orig));
+            let cur: u64 = arg_value(orig["args"].as_array().unwrap(), &ctx.arg).unwrap().parse().unwrap();
+            assert_eq!(ctx.default, cur, "{}: default differs from the config", p.id);
+            assert!(ctx.choices.contains(&ctx.default));
+        }
+    }
+
+    /// The real blocks of profiles.json, every offered size: context once, extras once, removed flags gone.
+    #[test]
+    fn real_blocks_every_choice() {
+        for p in real_profiles() {
+            let orig = read_config(&p).unwrap();
+            let ctx = resolve_context(&p, Some(&orig));
+            for &size in &ctx.choices {
+                let k = size.to_string();
+                let d = derive_config(&orig, &ctx, size);
+                let args = d["args"].as_array().unwrap();
+                assert_eq!(count(args, &ctx.arg), 1, "{} {size}", p.id);
+                assert_eq!(arg_value(args, &ctx.arg).unwrap(), k);
+                for f in ctx.remove_args.get(&k).into_iter().flatten() {
+                    assert_eq!(count(args, f), 0, "{} {size}: {f} not removed", p.id);
+                    if let Some(w) = d["args_written"].as_array() {
+                        assert_eq!(count(w, f), 0, "{} {size}: {f} left in args_written", p.id);
+                    }
+                }
+                for (f, v) in arg_pairs(ctx.extra_args.get(&k).map(|v| v.as_slice()).unwrap_or(&[])) {
+                    assert_eq!(count(args, &f), 1, "{} {size}: {f} count", p.id);
+                    if let Some(v) = v {
+                        assert_eq!(arg_value(args, &f).unwrap(), v);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remove_args_drop_flag_and_value() {
+        let orig = json!({"exe": "strata.exe", "args": ["--max-context", "131072", "--kv-grow", "--kv-resident", "1024", "--kv", "int8"], "args_written": ["--max-context", "131072", "--kv-grow"]});
+        let mut ctx = Context { default: 131072, choices: vec![131072, 262144], arg: "--max-context".into(), ..Default::default() };
+        ctx.remove_args.insert("262144".into(), vec!["--kv-grow".into(), "--kv-resident".into()]);
+        ctx.extra_args.insert("262144".into(), vec!["--kv-resident".into(), "32768".into()]);
+        let d = derive_config(&orig, &ctx, 262144);
+        let a = d["args"].as_array().unwrap();
+        assert_eq!(count(a, "--kv-grow"), 0);
+        assert_eq!(count(a, "--kv-resident"), 1);
+        assert_eq!(arg_value(a, "--kv-resident").as_deref(), Some("32768"));
+        assert_eq!(arg_value(a, "--kv").as_deref(), Some("int8"));
+        assert_eq!(count(d["args_written"].as_array().unwrap(), "--kv-grow"), 0);
+        assert_eq!(arg_value(a, "--max-context").as_deref(), Some("262144"));
+    }
+
+    #[test]
+    fn missing_flag_is_added_and_block_defaults() {
+        let orig = json!({"exe": "C:/x/strata-q4-lite.exe", "args": ["--model", "m.strata", "--kv", "int8"], "env": {}});
+        let p = Profile { id: "t".into(), name: "t".into(), note: String::new(), expected_tps: 0.0, exe: String::new(), args: vec![], cwd: String::new(), env: HashMap::new(), port: 1, log: String::new(), context: None, aliases: vec![] };
+        let ctx = resolve_context(&p, Some(&orig));
+        assert_eq!(ctx.arg, "--max-ctx");
+        assert_eq!(ctx.choices, vec![ctx.default]);
+        let d = derive_config(&orig, &ctx, 65536);
+        assert_eq!(arg_value(d["args"].as_array().unwrap(), "--max-ctx").as_deref(), Some("65536"));
+        assert_eq!(count(d["args"].as_array().unwrap(), "--kv"), 1);
+    }
+
+    #[test]
+    fn prepare_run_writes_runtime_copy_only() {
+        let base = std::env::temp_dir().join(format!("strata-desk-test-{}", std::process::id()));
+        for p in real_profiles() {
+            let cfg_path = config_path(&p).unwrap();
+            let before = std::fs::read(&cfg_path).unwrap();
+            let ctx = resolve_context(&p, read_config(&p).as_ref());
+            let run = prepare_run(&base, &p, ctx.default, None).unwrap();
+            let derived = config_path(&run).unwrap();
+            assert!(derived.ends_with(&format!("{}-{}.json", p.id, ctx.default)));
+            assert!(Path::new(&derived).starts_with(base.join("runtime")));
+            assert_eq!(std::fs::read(&cfg_path).unwrap(), before, "{}: original config changed", p.id);
+            assert!(prepare_run(&base, &p, 12345, None).is_err(), "size outside choices must be refused");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

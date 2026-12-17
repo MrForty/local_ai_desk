@@ -1,0 +1,9 @@
+# build output
+app/src-tauri/target/
+# per-PC files written at run time next to StrataDesk.exe
+runtime/
+tuning/
+settings.json
+profiles.json*
+*.exe
+backup-*/

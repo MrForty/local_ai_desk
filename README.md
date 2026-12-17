@@ -1,0 +1,147 @@
+# Strata Desk 1.0.0
+
+App desktop per Windows (Tauri 2: backend in Rust, interfaccia HTML/JS/CSS) che carica, confronta e serve i modelli Qwen4-35B-A3B ottimizzati che girano sul motore Strata locale.
+
+## Avvio e installazione
+- Avvia `C:\AI\qwen-studio\StrataDesk.exe`, oppure il collegamento **Strata Desk** sul Desktop.
+- In alternativa usa l'installer `dist\Strata Desk_1.0.0_x64-setup.exe`, che installa solo per l'utente corrente. La copia installata legge comunque `profiles.json` e `settings.json` da `C:\AI\qwen-studio`.
+- Requisiti: Windows 11, WebView2 (già presente), Strata in `C:\AI\strata-tuned` e i modelli in `C:\AI\Strata-data`.
+
+## File
+| File | Cosa contiene |
+|---|---|
+| `profiles.json` | i profili: comando, cartella di lavoro, variabili d'ambiente, porta, log, tok/s attesi e blocco `context` |
+| `settings.json` | host, porta e API key del gateway, ultimo profilo, avvio automatico del gateway, contesto scelto per ogni profilo |
+| `runtime\<id>-<ctx>.json` | i config derivati che l'app genera a ogni caricamento (si possono cancellare) |
+| `app\` | i sorgenti (`src-tauri\src\main.rs` e `ui\`) |
+
+I launcher `C:\AI\run-qwen4-*.bat` e i config in `C:\AI\strata-tuned\terminal` non vengono mai modificati.
+
+## Profili
+I profili sono divisi in **Originali** (IQ3_XXS, Compact, Balanced) e **Uncensored** (id `unc-*`, con badge). L'app rilegge `profiles.json` ogni 10 s e segnala in rosso i percorsi che mancano (exe, cwd, config, file del modello).
+
+- **Carica / Passa a / Ferma**: il cambio di modello chiude l'intero albero di processi (`taskkill /T`), avvia il nuovo modello senza finestra console e aspetta che `/health` dica che è caricato. Se la porta 8080 è già occupata, il caricamento si ferma con un errore.
+- **Pre-check**: cerca Ollama, LM Studio, llama-server e gli altri processi che occupano la VRAM. «Chiudi» chiede sempre conferma e non tocca mai un processo Strata avviato da altri.
+- **Porte**: «Verifica porte» mostra chi occupa la porta del motore (8080) e quella del gateway (1234). «Chiudi» compare solo per i modelli avviati da Strata Desk, anche rimasti aperti dopo un crash: si riconoscono perché `server.py` usa un config in `runtime\`. Gli altri processi, compresi gli Strata avviati dai `.bat`, vengono solo mostrati. Se al caricamento la porta è tenuta da un modello rimasto aperto, l'app propone di chiuderlo e poi prosegue.
+- Chiudendo la finestra viene fermato anche il modello.
+
+## Contesto
+Per ogni profilo c'è un menu (32K / 64K / 128K / 256K) che mostra solo le taglie previste. Il tooltip riporta i tok/s attesi, dove sono noti.
+
+Il contesto è un argomento del motore, scritto nel config JSON che `server.py` riceve con `--config`: `--max-context` per `strata.exe`, `--max-ctx` per `strata-q4-lite.exe`. A ogni caricamento l'app:
+1. copia il config originale in `runtime\<id>-<ctx>.json`;
+2. imposta il contesto scelto (lo sostituisce o lo aggiunge, senza duplicarlo; vale sia per `args` sia per `args_written`);
+3. toglie le flag indicate in `remove_args`, insieme al loro valore;
+4. aggiunge `extra_args` (senza duplicati) ed `extra_env` della taglia scelta;
+5. avvia `server.py --config` su quella copia.
+
+Schema del blocco nel profilo:
+```json
+"context": {
+  "default": 131072,
+  "choices": [32768, 65536, 131072, 262144],
+  "arg": "--max-context",
+  "extra_args": {"131072": ["--kv-grow"], "262144": ["--kv-resident", "32768"]},
+  "extra_env": {},
+  "remove_args": {"262144": ["--kv-grow"]},
+  "expected_tps": {"131072": "~98 a pieno contesto"}
+}
+```
+Se il blocco manca, il default è il valore scritto nel config ed è anche l'unica scelta. La scelta viene ricordata per ogni profilo. Se cambi il contesto mentre quel modello è carico, l'app chiede conferma e lo ricarica.
+
+Impostazioni attuali:
+| Profili | Flag | Taglie | Extra |
+|---|---|---|---|
+| iq3xxs, unc-heretic, unc-sc117 | `--max-context` | 32K–256K | `--kv-grow`; a 256K `--kv-resident 32768` al posto di `--kv-grow` |
+| balanced, unc-balanced | `--max-context` | 32K–128K | `--kv-grow` |
+| compact, unc-compact | `--max-ctx` | 32K–128K | nessuno (K/V elastica di serie) |
+
+### Margine di RAM
+Nei config di IQ3_XXS, Heretic, SC117 e dei due Balanced, `env` contiene `STRATA_RESIDENT_HEADROOM_GIB=4`: la copia in RAM degli expert lascia liberi 4 GB invece degli 8 di serie. Con poca RAM libera, gli 8 GB costringevano il motore a leggere gli expert dall'SSD durante i prompt lunghi (IQ3_XXS a 256K, prompt da 51K token, circa 9,5 GB disponibili al motore, due prove per valore: da 1.293-1.322 a 2.972 tok/s). Se al motore restano solo 5-6 GB, il margine a 4 GB peggiora invece i prompt lunghi (circa 1.340 tok/s contro 2.400) ma migliora la generazione (circa 137 tok/s contro 93). Sul Balanced non cambia nulla di misurabile. Backup dei config precedenti: `.bak-headroom`.
+
+## Monitor
+Si aggiorna ogni secondo e mostra:
+- VRAM, GPU (uso, temperatura, potenza), RAM di sistema, RAM dell'albero di processi del modello, CPU;
+- contesto attivo, expert in VRAM, hit rate della cache degli expert, prefill e tok/s dell'ultima richiesta;
+- grafico dei tok/s degli ultimi 2 minuti;
+- log completo (stdout del server più il log dell'engine), con ricerca, autoscroll e copia; il buffer tiene 5000 righe.
+
+Il motore q4-lite (Compact) non scrive nel log l'hit rate della cache, quindi quel riquadro mostra «n/d».
+
+## Chat
+Sorgenti in `ui\chat.js` e `ui\chat.css`; parti adattate dall'app ufficiale Strata (MIT, vedi `ui\vendor\LICENZE.txt`).
+- **Conversazioni** salvate in IndexedDB nel profilo WebView2 dell'app, con ricerca, rinomina, eliminazione ed esportazione in Markdown. Ogni conversazione è un albero: «Modifica» e «Rigenera» aggiungono una versione (frecce ‹ ›) e non cancellano le altre.
+- **Allegati**: testo, codice e PDF con testo (pulsante, trascinamento o incolla). Il contenuto viene inserito nel messaggio, con la stima dei token. Le immagini no: i profili attuali non hanno il lettore di immagini.
+- **Anteprima** di HTML, SVG e Markdown di fianco alla chat, aperta da sola per le pagine complete. Unisce i blocchi CSS e JS della stessa risposta. Gira in un iframe isolato con `connect-src 'none'`: non può chiamare i comandi dell'app né inviare dati; carica script e stili solo da https. Gli errori della pagina compaiono sotto, con «Chiedi la correzione».
+- Markdown con tabelle, formule (KaTeX) e codice colorato (Prism). «Salva» scrive in Download senza sovrascrivere.
+- Sotto ogni risposta: tok/s, tempo al primo token, token e durata; in alto il contesto occupato. Tasti: Invio, Shift+Invio, Esc (ferma), Ctrl+N.
+- Prova automatica con un modello finto: `node app\test\chat-check.mjs <exe compilato con --features custom-protocol>`.
+
+## Gateway OpenAI-compatibile (scheda Server)
+- Proxy di `/v1/*` verso Strata, con passthrough dello streaming SSE, CORS e log delle richieste con i tok/s di ciascuna. `/v1/models` restituisce il modello attivo e il suo `context_length`.
+- Il default è `127.0.0.1:1234`, senza API key: è il caso di OpenCode e Hermes sullo stesso PC.
+- `0.0.0.0` apre il gateway alla rete locale. Senza key l'interfaccia mostra un avviso; la key si passa con `Authorization: Bearer <key>` oppure `x-api-key` (401 se è errata). In LAN potrebbe servire una regola nel Firewall di Windows.
+
+**OpenCode** (`opencode.json`; la scheda Server genera la versione con l'id esatto del modello carico):
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "strata": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Strata Desk",
+      "options": { "baseURL": "http://127.0.0.1:1234/v1" },
+      "models": { "qwen4-35b-a3b-gsq-rco-iq3_xxs": { "name": "Qwen4 35B A3B" } }
+    }
+  },
+  "model": "strata/qwen4-35b-a3b-gsq-rco-iq3_xxs"
+}
+```
+**Hermes**: provider «Custom endpoint (OpenAI-compatible)», `base_url http://127.0.0.1:1234/v1`, model uguale all'id restituito da `/v1/models`, API key qualsiasi (la key non è attiva).
+
+**Altri client**: `OPENAI_BASE_URL=http://127.0.0.1:1234/v1`, `OPENAI_API_KEY=none`.
+
+## Libreria dei modelli (scheda Libreria)
+Sorgenti in `src-tauri\src\models.rs` e `models.py` (incluso nell'exe, scritto in `runtime\`) e in `ui\library.js`.
+- **Catalogo Strata**: si aggiorna ogni volta che apri la scheda, leggendo le tabelle dei modelli dall'ultima release di `Niko1221/Strata`. I sorgenti scaricati vengono solo letti, mai eseguiti. Senza rete mostra il catalogo della copia locale. «Consigliato» è il file più grande che sta tutto in VRAM.
+- **Cerca su HuggingFace**: trova le versioni di Qwen4-35B-A3B, Qwen3.6-35B-A3B e Ornith 1.5. «Vedi i file» legge solo le intestazioni dei file e usa il controllo di compatibilità di Strata. Ciò che il motore non può usare, o che non sta in 16 GB di VRAM e 32 GB di RAM, resta elencato a parte con il motivo.
+- **Scarica**: verifica lo spazio, scarica (un download interrotto riprende), controlla lo SHA-256, prepara il modello e aggiunge il profilo con le impostazioni misurate su questo PC: DFlash2, profilo degli expert, margine di RAM a 4 GB, contesto 128K (32K per Qwen3.6 e Ornith, che usano MTP). Se un modello richiede un motore più recente di `strata-tuned`, usa la versione più nuova installata da Aggiornamenti. I tok/s dei nuovi profili sono stime.
+- **Elimina**: mostra i file e lo spazio liberato, chiede conferma e cancella in modo definitivo. Non è possibile per il modello in uso. I file usati anche da altri profili e quelli comuni (PLE, DFlash2, profilo degli expert, vocabolario MTP) non vengono toccati. `profiles.json` precedente resta in `profiles.json.bak`.
+- Ogni modello scaricato sta in `C:\AI\Strata-data\models\qwen4-35b-a3b\desk\<id>`.
+- Prova automatica con modelli finti: `node app\test\library-check.mjs <exe compilato>`.
+
+## Questo PC: adattamento automatico al computer (scheda Questo PC)
+Sorgenti in `src-tauri\src\machine.rs`, `machine.py` e `install.ps1` (inclusi nell'exe, scritti in `runtime\`) e in `ui\machine.js`. Il lavoro lo fa Strata stesso: rilevamento, catalogo, installazione e messa a punto sono i suoi; Strata Desk sceglie e collega.
+- **Su un PC senza Strata**: «Installa Strata» esegue l'installer ufficiale della release v0.2.33 (circa 64 MB, controlla checksum e firma, va in `%LOCALAPPDATA%\Strata`, senza permessi di amministratore e senza toccare il PATH). Le cartelle di Strata Desk diventano `%LOCALAPPDATA%\StrataDesk` e le schede Libreria e Aggiornamenti, legate a `C:\AI\strata-tuned`, non compaiono.
+- **Rilevamento**: scheda video (NVIDIA prima, AMD sperimentale), VRAM, driver, RAM, processore e disco, dal lettore di Strata.
+- **Modello consigliato**: la versione ufficiale di Qwen4-35B-A3B (Unsloth o ISTA-DASLab, non le uncensored) più grande che sta tutta nella scheda, con 1,5 GiB di margine oltre ai pesi, purché la tabella PLE stia in RAM con 6 GB per il sistema. Se nessuna sta, Compact, che tiene in RAM la parte che non entra. Contesto iniziale 128K da 12 GB di VRAM in su, altrimenti 32K. **Il margine di 1,5 GiB è tarato solo su questa RTX 4060 Ti 16 GB** (`MARGIN_GIB` in `machine.py`). Le altre versioni restano scaricabili dall'elenco.
+- **Scarica e prepara**: usa il launcher di Strata (`Runner.run(start=False)`): motore per la scheda (circa 0,5 GB), modello, config; il lettore di immagini resta spento perché la chat non lo usa. Poi aggiunge il profilo `pc-<modello>` a `profiles.json` (il precedente resta in `profiles.json.bak`).
+- **Messa a punto**: `strata tune auto` sul config derivato del profilo, con il contesto scelto (circa 12-15 minuti, ferma e poi ricarica il modello attivo). Tiene solo un guadagno misurato, che `server.py` applica a ogni caricamento. Le messe a punto di Strata Desk stanno in `tuning\` (`STRATA_PRESET_DIR`), quindi gli avvii dai `.bat` non cambiano. «Disattiva» / «Riattiva» usano `strata presets off` / `apply`. Non vale per i profili Compact di `strata-q4-lite`.
+- Prova su un PC nuovo simulato (scarica davvero Strata e il motore): `node app\test\machine-check.mjs <exe compilato> <cartella di prova> [modello]`.
+
+## Aggiornamenti di Strata (scheda Aggiornamenti)
+- **Controlla aggiornamenti** legge le release di `Niko1221/Strata` su GitHub e mostra quelle più recenti della build originale (`C:\AI\strata-tuned`), con le note.
+- **Installa** crea `C:\AI\strata-versions\<versione>`, scarica i sorgenti, prova ad applicare le modifiche locali di `strata-tuned` (se non si applicano usa i sorgenti ufficiali e lo segnala) e compila con le stesse opzioni di `build-sm89.bat` e `build-q4lite-sm89.bat`. Se si interrompe, «Riprendi» continua.
+- **Confronta** carica il profilo scelto 4 volte (originale, nuova, nuova, originale), con gli stessi 3 prompt ripetuti 3 volte per caricamento, e salva la media geometrica delle mediane per prompt in `strata-desk.json` nella cartella della versione.
+- **Attiva / Ripristina** cambia solo `engine` in `settings.json`: al caricamento successivo il config derivato in `runtime\` punta all'altra cartella. `strata-tuned`, i suoi config e `profiles.json` non vengono mai modificati.
+- Se una versione non ha il motore Compact compilato, quei profili restano sull'originale. L'ambiente Python è quello di `strata-tuned`: se `requirements.txt` cambia, la scheda lo segnala.
+- Per eliminare una versione, ripristina l'originale e cancella la sua cartella.
+
+## Prestazioni misurate su questo PC (RTX 4060 Ti 16 GB, 14/12/2026)
+| Profilo | Contesto | Pronto in | Decode (codice, circa 1000–1400 token) | TTFT |
+|---|---|---|---|---|
+| IQ3_XXS + DFlash2 | 128K | 48 s | (chat breve 82 tok/s) | 0,41 s |
+| IQ3_XXS + DFlash2 | 256K (kv-resident) | 43 s | 154 tok/s | 0,22 s |
+| Compact | 64K / 128K | 38 s | 102 / 112 tok/s | 0,41 s |
+| Uncensored Compact | 128K | 30–36 s | 110 tok/s (stesso valore lanciandolo dal .bat) | 0,45 s |
+| Balanced + DFlash2 | 128K | 42 s | 61,5 tok/s (38,6 alla prima richiesta, a freddo) | 0,7–4,8 s |
+
+## Test e build
+```powershell
+cd C:\AI\qwen-studio\app\src-tauri
+cargo test --release
+cargo tauri build
+Copy-Item target\release\StrataDesk.exe C:\AI\qwen-studio\StrataDesk.exe -Force
+Copy-Item "target\release\bundle\nsis\Strata Desk_1.0.0_x64-setup.exe" C:\AI\qwen-studio\dist\ -Force
+```
+I test unitari controllano i config derivati per ogni profilo reale e ogni taglia: flag del contesto presente una sola volta, nessuna flag dell'altro motore, extra applicati senza duplicati, `remove_args` rispettato e config originale identico.
