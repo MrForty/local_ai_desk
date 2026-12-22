@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Strata Desk</title>
+<title>Local AI Desk</title>
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="vendor/katex.min.css">
 <link rel="stylesheet" href="chat.css">
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="logo"><i></i><i></i><i></i></span>Strata Desk</div>
+  <div class="brand"><span class="logo"><i></i><i></i><i></i></span>Local AI Desk</div>
   <div class="pill" id="st-pill"><span class="dot"></span><span id="st-text">spento</span></div>
   <div class="top-metrics">
     <span title="Velocità di decode corrente">⚡ <b id="top-tps">–</b> tok/s</span>
@@ -154,6 +154,8 @@
         <div class="cx-bar">
           <button class="btn ghost sm" id="c-attach" title="Testo, codice o PDF. Puoi anche trascinarli o incollarli.">Allega</button>
           <input type="file" id="c-file" multiple hidden>
+          <label class="chk" title="Genera più soluzioni una dopo l'altra, scarta quelle troncate e tiene la più corta. Nel test su 300 compiti di codice: 69,8% giuste con una, 71,6% con 3, 72,2% con 4; l'attesa cresce in proporzione."><input type="checkbox" id="c-hard"> Compito difficile</label>
+          <select id="c-hardn" class="sm" aria-label="Numero di soluzioni" title="Numero di soluzioni"><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option></select>
           <label class="chk grow"><input type="checkbox" id="think"> Ragionamento</label>
           <button class="btn" id="send">Invia</button>
           <button class="btn ghost hidden" id="stop" title="Esc">Ferma</button>

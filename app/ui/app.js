@@ -253,7 +253,7 @@ function renderServer() {
   if (k === snipKey) return; snipKey = k;
   const oc = JSON.stringify({
     $schema: 'https://opencode.ai/config.json',
-    provider: { strata: { npm: '@ai-sdk/openai-compatible', name: 'Strata Desk', options: { baseURL: base, ...(st.api_key ? { apiKey: st.api_key } : {}) }, models: { [model]: { name: S.profile?.name || model } } } },
+    provider: { strata: { npm: '@ai-sdk/openai-compatible', name: 'Local AI Desk', options: { baseURL: base, ...(st.api_key ? { apiKey: st.api_key } : {}) }, models: { [model]: { name: S.profile?.name || model } } } },
     model: `strata/${model}`,
   }, null, 2);
   const hermes = `Provider: Custom endpoint (OpenAI-compatible)\nbase_url: ${base}\nmodel:    ${model}\napi_key:  ${st.api_key || '(qualsiasi valore, la key non è attiva)'}`;

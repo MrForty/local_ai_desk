@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Strata Desk: desktop front-end for the local Strata engine (model switcher, live monitor,
+//! Local AI Desk: desktop front-end for the local Strata engine (model switcher, live monitor,
 //! chat with speed stats, OpenAI-compatible gateway for agents).
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -804,6 +804,7 @@ async fn gw_handler(State(s): State<S>, req: Request) -> Response {
     }
     let ct = req.headers().get(header::CONTENT_TYPE).cloned();
     let accept = req.headers().get(header::ACCEPT).cloned();
+    let xbest = req.headers().get("x-best-of").cloned();
     let body = match axum::body::to_bytes(req.into_body(), 512 << 20).await {
         Ok(b) => b,
         Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": {"message": e.to_string()}})),
@@ -814,7 +815,7 @@ async fn gw_handler(State(s): State<S>, req: Request) -> Response {
         if let Some(id) = want.as_deref().and_then(|w| profile_for_model(&s.base, w)) {
             if let Err(e) = ensure_profile(&s, &id).await {
                 gw_log(&s, format!("{peer} {method} {path} 503 (cambio modello a {id}: {e})"));
-                return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": {"message": format!("Strata Desk: {e}")}}));
+                return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": {"message": format!("Local AI Desk: {e}")}}));
             }
         }
     }
@@ -824,7 +825,16 @@ async fn gw_handler(State(s): State<S>, req: Request) -> Response {
     };
     if !ready {
         gw_log(&s, format!("{peer} {method} {path} 503 (nessun modello pronto)"));
-        return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": {"message": "no model loaded in Strata Desk"}}));
+        return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": {"message": "no model loaded in Local AI Desk"}}));
+    }
+    // opt-in per request ("best_of": N in the body, or the X-Best-Of header): other clients are not affected
+    if method == axum::http::Method::POST && path.starts_with("/v1/chat/completions") {
+        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+            let n = best_of_n(&v, xbest.as_ref());
+            if n >= 2 {
+                return gw_best_of(s.clone(), port, v, n, format!("{peer} {method} {path}")).await;
+            }
+        }
     }
     let mut rb = s.http.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).body(body);
     if let Some(c) = ct {
@@ -867,6 +877,149 @@ async fn gw_handler(State(s): State<S>, req: Request) -> Response {
             resp
         }
     }
+}
+
+// ---------------------------------------------------------------- best-of-N ("Compito difficile")
+// N answers one after the other with different seeds; the ones cut by max_tokens are dropped and the shortest of the
+// rest wins (all cut: the shortest anyway). Measured on 300 coding tasks (C:\AI\probe\k8\bestofn_small.txt):
+// 69.8% right with one answer, 71.6% with N=3, 72.2% with N=4, 73.7% with N=8.
+
+struct Cand {
+    resp: Value,
+    finish: String,
+    toks: u64,
+    secs: f64,
+}
+
+fn best_of_n(body: &Value, header: Option<&HeaderValue>) -> u32 {
+    let n = body.get("best_of").and_then(|v| v.as_u64()).or_else(|| header.and_then(|h| h.to_str().ok()?.trim().parse().ok())).unwrap_or(1);
+    n.min(8) as u32
+}
+
+fn pick_best(c: &[Cand]) -> usize {
+    (0..c.len()).min_by_key(|&i| (c[i].finish == "length", c[i].toks)).unwrap_or(0)
+}
+
+async fn best_of_run(http: &reqwest::Client, port: u16, body: &Value, n: u32, prog: impl Fn(u32, &[Cand])) -> Result<(Vec<Cand>, usize), String> {
+    let mut b = body.clone();
+    let o = b.as_object_mut().ok_or("il corpo della richiesta non è un oggetto JSON")?;
+    o.remove("best_of");
+    o.remove("stream_options");
+    o.insert("stream".into(), json!(false));
+    let seed0 = o.get("seed").and_then(|v| v.as_u64()).filter(|s| *s > 0)
+        .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() % 1_000_000_000).unwrap_or(0) + 1);
+    let mut c: Vec<Cand> = Vec::new();
+    for k in 0..n {
+        prog(k + 1, &c);
+        b["seed"] = json!(seed0 + k as u64);
+        let t = Instant::now();
+        let r = http.post(format!("http://127.0.0.1:{port}/v1/chat/completions")).header(header::CONTENT_TYPE, "application/json").body(b.to_string()).send().await.map_err(|e| e.to_string())?;
+        if !r.status().is_success() {
+            let code = r.status();
+            return Err(format!("HTTP {code}: {}", r.text().await.unwrap_or_default()));
+        }
+        let resp: Value = serde_json::from_slice(&r.bytes().await.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let ch = &resp["choices"][0];
+        let finish = ch["finish_reason"].as_str().unwrap_or("").to_string();
+        let toks = resp["usage"]["completion_tokens"].as_u64().unwrap_or_else(|| {
+            let m = &ch["message"];
+            (m["content"].as_str().unwrap_or("").len() + m["reasoning_content"].as_str().unwrap_or("").len()) as u64 / 4
+        });
+        c.push(Cand { resp, finish, toks, secs: t.elapsed().as_secs_f64() });
+    }
+    prog(n + 1, &c);
+    let best = pick_best(&c);
+    Ok((c, best))
+}
+
+/// summary for clients: which one was kept and what the others were (with their text only when `text`)
+fn best_of_info(c: &[Cand], best: usize, text: bool) -> Value {
+    json!({"n": c.len(), "chosen": best + 1, "candidates": c.iter().map(|x| {
+        let m = &x.resp["choices"][0]["message"];
+        let mut v = json!({"tokens": x.toks, "finish_reason": x.finish, "seconds": (x.secs * 10.0).round() / 10.0});
+        if text {
+            v["content"] = m["content"].clone();
+            v["reasoning_content"] = m["reasoning_content"].clone();
+        }
+        v
+    }).collect::<Vec<_>>()})
+}
+
+fn summed_usage(c: &[Cand]) -> Value {
+    let sum = |k: &str| c.iter().map(|x| x.resp["usage"][k].as_u64().unwrap_or(0)).sum::<u64>();
+    let (p, t) = (sum("prompt_tokens"), c.iter().map(|x| x.toks).sum::<u64>());
+    json!({"prompt_tokens": p, "completion_tokens": t, "total_tokens": p + t})
+}
+
+/// gateway side: answers as a normal chat completion (JSON, or SSE when the client asked for a stream),
+/// with usage = all N answers and a "best_of" summary; SSE comments keep the connection alive meanwhile
+async fn gw_best_of(s: S, port: u16, body: Value, n: u32, label: String) -> Response {
+    let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let usage_chunk = body.pointer("/stream_options/include_usage").and_then(|v| v.as_bool()).unwrap_or(false);
+    let t0 = Instant::now();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let s2 = s.clone();
+    let tx2 = tx.clone();
+    let job = tauri::async_runtime::spawn(async move {
+        let r = best_of_run(&s2.http, port, &body, n, |k, _| {
+            let _ = tx2.send(format!(": best-of {}/{n}\n\n", k.min(n)));
+        })
+        .await;
+        match &r {
+            Ok((c, b)) => gw_log(&s2, format!("{label} — best-of {n}: scelta {} di {n} ({}), {:.1}s", b + 1,
+                c.iter().map(|x| format!("{} tok{}", x.toks, if x.finish == "length" { " troncata" } else { "" })).collect::<Vec<_>>().join(", "), t0.elapsed().as_secs_f64())),
+            Err(e) => gw_log(&s2, format!("{label} — best-of {n} fallito: {e}")),
+        }
+        r
+    });
+    if !stream {
+        drop(tx);
+        return match job.await {
+            Ok(Ok((c, b))) => {
+                let mut v = c[b].resp.clone();
+                v["usage"] = summed_usage(&c);
+                v["best_of"] = best_of_info(&c, b, false);
+                json_resp(StatusCode::OK, v)
+            }
+            Ok(Err(e)) => json_resp(StatusCode::BAD_GATEWAY, json!({"error": {"message": format!("best_of: {e}")}})),
+            Err(e) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": {"message": e.to_string()}})),
+        };
+    }
+    tauri::async_runtime::spawn(async move {
+        let out = match job.await {
+            Ok(Ok((c, b))) => {
+                let v = &c[b].resp;
+                let m = &v["choices"][0]["message"];
+                let base = json!({"id": v["id"], "object": "chat.completion.chunk", "created": v["created"], "model": v["model"]});
+                let chunk = |choices: Value, extra: Option<(&str, Value)>| {
+                    let mut x = base.clone();
+                    x["choices"] = choices;
+                    if let Some((k, e)) = extra {
+                        x[k] = e;
+                    }
+                    format!("data: {x}\n\n")
+                };
+                let mut delta = json!({"role": "assistant", "content": m["content"].as_str().unwrap_or("")});
+                if let Some(r) = m["reasoning_content"].as_str().filter(|r| !r.is_empty()) {
+                    delta["reasoning_content"] = json!(r);
+                }
+                let mut o = chunk(json!([{"index": 0, "delta": delta, "finish_reason": null}]), None);
+                o += &chunk(json!([{"index": 0, "delta": {}, "finish_reason": c[b].finish}]), Some(("best_of", best_of_info(&c, b, false))));
+                if usage_chunk {
+                    o += &chunk(json!([]), Some(("usage", summed_usage(&c))));
+                }
+                o
+            }
+            Ok(Err(e)) => format!("data: {}\n\n", json!({"error": {"message": format!("best_of: {e}")}})),
+            Err(e) => format!("data: {}\n\n", json!({"error": {"message": e.to_string()}})),
+        };
+        let _ = tx.send(out + "data: [DONE]\n\n");
+    });
+    let body = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (Ok::<Bytes, std::io::Error>(Bytes::from(x)), rx)) });
+    let mut resp = Response::new(Body::from_stream(body));
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
 }
 
 async fn gw_start(s: S) -> Result<String, String> {
@@ -1126,7 +1279,7 @@ fn precheck_inner(s: &App) -> Vec<Proc> {
         let is_ours = ours.contains(&pid);
         out.push(Proc {
             pid,
-            name: if is_ours { format!("{name} (Strata Desk)") } else { name },
+            name: if is_ours { format!("{name} (Local AI Desk)") } else { name },
             kind: kind.into(),
             vram_mib: vram.get(&pid).copied(),
             ram_mib: pr.memory() >> 20,
@@ -1205,13 +1358,13 @@ fn check_ports_inner(s: &App) -> Vec<PortUse> {
             let cmd: Vec<String> = pr.map(|p| p.cmd().iter().map(|a| a.to_string_lossy().to_string()).collect()).unwrap_or_default();
             let active = ours.contains(&pid);
             let (kind, closable) = if pid == std::process::id() {
-                ("gateway di Strata Desk", false)
+                ("gateway di Local AI Desk", false)
             } else if active {
                 ("modello attivo", true)
             } else if is_desk_model(&cmd, &s.base) {
-                ("modello rimasto aperto da Strata Desk", true)
-            } else if name.eq_ignore_ascii_case("StrataDesk.exe") {
-                ("altra finestra di Strata Desk", false)
+                ("modello rimasto aperto da Local AI Desk", true)
+            } else if ["LocalAIDesk.exe", "StrataDesk.exe"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
+                ("altra finestra di Local AI Desk", false)
             } else if is_server_py(&cmd) {
                 ("Strata avviato fuori dal programma", false)
             } else {
@@ -1239,7 +1392,7 @@ async fn close_port(s: tauri::State<'_, S>, port: u16, pid: u32) -> Result<(), S
     let s = s.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let Some(u) = check_ports_inner(&s).into_iter().find(|u| u.port == port && u.pid == pid && u.closable) else {
-            return Err(format!("la porta {port} non è occupata da un modello avviato da Strata Desk: non la chiudo"));
+            return Err(format!("la porta {port} non è occupata da un modello avviato da Local AI Desk: non la chiudo"));
         };
         push_log(&s, format!("[desk] libero la porta {port}: chiudo {} (pid {pid}), {}", u.name, u.kind));
         if u.active {
@@ -1291,7 +1444,7 @@ fn server_stop(s: tauri::State<'_, S>) {
 }
 
 #[tauri::command]
-async fn chat(s: tauri::State<'_, S>, body: Value, on_event: Channel<String>) -> Result<(), String> {
+async fn chat(s: tauri::State<'_, S>, body: Value, best_of: Option<u32>, on_event: Channel<String>) -> Result<(), String> {
     let s = s.inner().clone();
     let (port, ready) = {
         let m = s.model.lock().unwrap();
@@ -1301,7 +1454,21 @@ async fn chat(s: tauri::State<'_, S>, body: Value, on_event: Channel<String>) ->
         return Err("nessun modello pronto".into());
     }
     let http = s.http.clone();
+    let n = best_of.unwrap_or(1).min(8);
     let task = tauri::async_runtime::spawn(async move {
+        if n >= 2 {
+            // same events as a stream: progress first, then the chosen answer in one piece, its own usage (for the
+            // context gauge) and the summary with the discarded answers
+            let ev = on_event.clone();
+            let (c, b) = best_of_run(&http, port, &body, n, move |k, c| {
+                let _ = ev.send(json!({"best_of_progress": {"k": k.min(n), "n": n, "done": c.len(), "seconds": c.iter().map(|x| x.secs).sum::<f64>()}}).to_string());
+            })
+            .await?;
+            let m = &c[b].resp["choices"][0]["message"];
+            let _ = on_event.send(json!({"choices": [{"index": 0, "delta": {"reasoning_content": m["reasoning_content"], "content": m["content"]}, "finish_reason": c[b].finish}]}).to_string());
+            let _ = on_event.send(json!({"usage": c[b].resp["usage"], "best_of": best_of_info(&c, b, true)}).to_string());
+            return Ok(());
+        }
         let r = http
             .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
             .header(header::CONTENT_TYPE, "application/json")
@@ -1479,7 +1646,7 @@ mod tests {
             let orig = read_config(&p).unwrap_or_else(|| panic!("{}: config not readable", p.id));
             let mut ctx = resolve_context(&p, Some(&orig));
             let exe = orig["exe"].as_str().unwrap().to_lowercase();
-            assert_eq!(ctx.arg, if exe.contains("q4-lite") { "--max-ctx" } else { "--max-context" }, "{}: wrong flag", p.id);
+            assert_eq!(ctx.arg, if exe.contains("q4-lite") { "--max-ctx" } else if exe.contains("nemochonk") { "--ctx" } else if exe.contains("llama-server") { "--ctx-size" } else { "--max-context" }, "{}: wrong flag", p.id);
             ctx.choices = SIZES.to_vec();
             for size in SIZES {
                 // synthetic extras: one replacing an existing option, one new valued, one bare
@@ -1551,6 +1718,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn best_of_keeps_shortest_untruncated() {
+        let c = |f: &str, t| Cand { resp: Value::Null, finish: f.into(), toks: t, secs: 0.0 };
+        assert_eq!(pick_best(&[c("stop", 900), c("length", 100), c("stop", 300)]), 2);
+        assert_eq!(pick_best(&[c("length", 6144), c("length", 4000)]), 1);
+        let h = HeaderValue::from_static("4");
+        assert_eq!(best_of_n(&json!({"best_of": 3}), Some(&h)), 3);
+        assert_eq!(best_of_n(&json!({}), Some(&h)), 4);
+        assert_eq!(best_of_n(&json!({"best_of": 50}), None), 8);
+        assert_eq!(best_of_n(&json!({}), None), 1);
     }
 
     #[test]

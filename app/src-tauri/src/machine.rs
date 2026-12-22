@@ -180,7 +180,7 @@ pub fn machine_tune(s: tauri::State<'_, S>, id: String) -> Result<(), String> {
                     }
                 })
             };
-            let name = format!("Strata Desk {}", p.name);
+            let name = format!("Local AI Desk {}", p.name);
             let c = strata_cmd(&s.base, &run, &["tune", "auto", &cfg, "--mode", "quick", "--status-file", &status.to_string_lossy(), "--name", &name]);
             let res = update::run_logged(s, c);
             done.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -257,8 +257,8 @@ mod tests {
     fn only_strata_engine_profiles_are_tunable() {
         for p in load_profiles(Path::new(DEFAULT_BASE)) {
             let cfg = read_config(&p);
-            let q4lite = cfg.as_ref().and_then(|c| c["exe"].as_str()).unwrap_or("").contains("q4-lite");
-            assert_eq!(tunable(&p, cfg.as_ref()), !q4lite, "{}", p.id);
+            let other = ["q4-lite", "nemochonk", "llama-server"].iter().any(|x| cfg.as_ref().and_then(|c| c["exe"].as_str()).unwrap_or("").contains(x));
+            assert_eq!(tunable(&p, cfg.as_ref()), !other, "{}", p.id);
         }
     }
 }

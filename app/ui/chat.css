@@ -74,3 +74,9 @@ button.chip, .chip button { cursor: pointer; } .chip button { background: none; 
 .token.tag, .token.selector, .token.deleted { color: #f59a9a; }
 .token.number, .token.boolean, .token.constant, .token.attr-name { color: #f5c07a; }
 .token.property, .token.variable, .token.builtin { color: #5eead4; }
+
+/* best-of-N: the discarded answers */
+.msg details.bo { margin-top: 6px; }
+.msg details.bo pre { white-space: pre-wrap; max-height: 320px; overflow: auto; font-size: 12px; }
+#c-hardn { padding: 2px 4px; }
+

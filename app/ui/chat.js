@@ -1,4 +1,4 @@
-// Chat di Strata Desk: conversazioni salvate (IndexedDB), allegati, markdown, anteprima del codice.
+// Chat di Local AI Desk: conversazioni salvate (IndexedDB), allegati, markdown, anteprima del codice.
 // Riconoscimento delle formule, regole del markdown e anteprima nella barra laterale sono adattati dall'app
 // ufficiale Strata (github.com/Niko1221/Strata, MIT, Copyright (c) 2026 Niko1221 and the Strata contributors):
 // vedi vendor/LICENZE.txt.
@@ -196,7 +196,7 @@ let C = newConv();          // open conversation
 let run = null;             // { c, node } while an answer is being written
 let files = [];             // attachments waiting to be sent
 let P = null;               // open preview
-const cfg = { temp: 0.7, maxtok: 8192, think: false, sys: '', auto: true, list: true, ...JSON.parse(localStorage.getItem('cx-cfg') || '{}') };
+const cfg = { temp: 0.7, maxtok: 8192, think: false, sys: '', auto: true, list: true, hard: false, hardN: 3, ...JSON.parse(localStorage.getItem('cx-cfg') || '{}') };
 const saveCfg = () => localStorage.setItem('cx-cfg', JSON.stringify(cfg));
 
 // A conversation is a tree: editing a message or asking again adds a sibling, so no answer is ever lost.
@@ -272,7 +272,7 @@ function drawMsgs() {
 }
 function msgEl(c, n) {
   const d = document.createElement('div'); d.className = 'msg ' + n.role; d.dataset.id = n.id;
-  d.innerHTML = `<div class="who">${n.role === 'user' ? 'tu' : esc(n.model || 'modello')}</div><div class="fl"></div><details class="think hidden"><summary></summary><div></div></details><div class="body"></div><div class="err hidden"></div><div class="foot"><span class="acts"></span><span class="stats"></span></div>`;
+  d.innerHTML = `<div class="who">${n.role === 'user' ? 'tu' : esc(n.model || 'modello')}</div><div class="fl"></div><details class="think hidden"><summary></summary><div></div></details><div class="body"></div><details class="bo hidden"><summary></summary><div></div></details><div class="err hidden"></div><div class="foot"><span class="acts"></span><span class="stats"></span></div>`;
   els.set(n.id, d); fill(c, n);
   return d;
 }
@@ -291,6 +291,13 @@ function fill(c, n) {
       t.firstChild.textContent = n.thinkMs ? `Ragionamento · ${(n.thinkMs / 1000).toFixed(1)} s` : 'Ragionamento';
       t.lastChild.textContent = n.reasoning;
     }
+  }
+  const bo = q('.bo'), B = n.bestOf; bo.classList.toggle('hidden', !B || live);
+  if (B && !live && bo._n !== B) {
+    bo._n = B; const why = (x) => x.finish_reason === 'length' ? 'troncata' : `${x.tokens} token`, rest = B.candidates.filter((_, i) => i + 1 !== B.chosen);
+    bo.firstChild.textContent = `Compito difficile: tenuta la soluzione ${B.chosen} di ${B.n} (la più corta non troncata) · ${B.candidates.map(why).join(', ')}`;
+    bo.lastChild.innerHTML = rest.map((x) => `<details><summary>Scartata · ${why(x)} · ${x.seconds} s</summary><pre></pre></details>`).join('');
+    bo.lastChild.querySelectorAll('pre').forEach((p, j) => { p.textContent = rest[j].content || ''; });
   }
   q('.err').textContent = n.err || ''; q('.err').classList.toggle('hidden', !n.err);
   if (live) { q('.acts').innerHTML = ''; if (n.content || n.reasoning) q('.stats').textContent = ''; return; }
@@ -377,15 +384,20 @@ async function generate(c, parent) {
   run = { c, node }; busy(); save(c); drawList();
   if (c === C) drawMsgs();
   const body = { model: S.profile.id, messages, stream: true, stream_options: { include_usage: true }, temperature: cfg.temp, max_tokens: cfg.maxtok, chat_template_kwargs: { enable_thinking: cfg.think } };
-  let chunks = 0, usage = null, first = 0, finish = '', raf = 0, saved = performance.now();
+  let chunks = 0, usage = null, first = 0, finish = '', raf = 0, saved = performance.now(), bo = null;
+  const bestOf = cfg.hard ? +cfg.hardN || 3 : 0;
   const t0 = performance.now();
   const paint = () => { raf = 0; const stick = nearEnd(); fill(c, node); if (c === C) { livePreview(node); if (stick) toEnd(); } };
-  const wait = setInterval(() => { if (first) return clearInterval(wait); const s = els.get(node.id)?.querySelector('.stats'); if (s) s.textContent = `leggo il messaggio… ${((performance.now() - t0) / 1000).toFixed(0)} s`; }, 500);
+  const wait = setInterval(() => { if (first) return clearInterval(wait); const s = els.get(node.id)?.querySelector('.stats'); if (!s) return; const el = (performance.now() - t0) / 1000;
+    s.textContent = !bestOf ? `leggo il messaggio… ${el.toFixed(0)} s` : !bo ? `compito difficile… ${el.toFixed(0)} s`
+      : `soluzione ${bo.k}/${bo.n} · ${el.toFixed(0)} s` + (bo.done ? ` · attesa stimata ancora ~${Math.max(0, Math.round(bo.seconds / bo.done * bo.n - el))} s` : ''); }, 500);
   const ch = new Channel();
   ch.onmessage = (data) => {
     let j; try { j = JSON.parse(data); } catch { return; }
     if (j.error) node.err = j.error.message || String(j.error);
     if (j.usage) usage = j.usage;
+    if (j.best_of_progress) bo = j.best_of_progress;
+    if (j.best_of) node.bestOf = j.best_of;
     const x = j.choices?.[0]; if (!x) return;
     const r = x.delta?.reasoning_content || x.delta?.reasoning || '', t = x.delta?.content || '', now = performance.now();
     if (r || t) { first ||= now; chunks++; }
@@ -395,7 +407,7 @@ async function generate(c, parent) {
     if (now - saved > 3000) { saved = now; save(c); }
     raf ||= requestAnimationFrame(paint);
   };
-  try { await invoke('chat', { body, onEvent: ch }); } catch (e) { if (String(e) === 'annullato') node.stopped = true; else node.err = String(e); }
+  try { await invoke('chat', { body, bestOf: bestOf || null, onEvent: ch }); } catch (e) { if (String(e) === 'annullato') node.stopped = true; else node.err = String(e); }
   clearInterval(wait); cancelAnimationFrame(raf);
   const end = performance.now(), toks = usage?.completion_tokens ?? chunks, gen = (end - first) / 1000;
   if (first) node.st = { ttft: (first - t0) / 1000, tps: gen > 0.05 ? Math.max(toks - 1, 0) / gen : 0, toks, est: !usage, dur: (end - t0) / 1000, finish, ctx: usage ? usage.prompt_tokens + usage.completion_tokens : 0 };
@@ -546,7 +558,7 @@ $('p-grip').onpointerdown = (e) => {
 };
 
 // ---------------------------------------------------------------- settings and export
-for (const [id, k] of [['sys', 'sys'], ['temp', 'temp'], ['maxtok', 'maxtok'], ['think', 'think'], ['c-auto', 'auto']]) {
+for (const [id, k] of [['sys', 'sys'], ['temp', 'temp'], ['maxtok', 'maxtok'], ['think', 'think'], ['c-auto', 'auto'], ['c-hard', 'hard'], ['c-hardn', 'hardN']]) {
   const e = $(id), box = e.type === 'checkbox';
   if (box) e.checked = cfg[k]; else e.value = cfg[k];
   e.oninput = () => { cfg[k] = box ? e.checked : typeof cfg[k] === 'number' ? (+e.value || (k === 'temp' ? 0 : 8192)) : e.value; saveCfg(); $('temp-v').textContent = cfg.temp; };
