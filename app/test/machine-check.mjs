@@ -1,13 +1,13 @@
 // Prova la scheda «Questo PC» come su un PC nuovo: nessuna cartella C:\AI, LOCALAPPDATA e APPDATA in una cartella di prova.
-// Uso: node machine-check.mjs <StrataDesk.exe compilato> <cartella di prova> [modello da preparare]
+// Uso: node machine-check.mjs <LocalAIDesk.exe compilato> <cartella di prova> [modello da preparare]
 // La cartella resta (Strata installato, modelli): riusarla salta i download già fatti. Scarica davvero Strata (~64 MB) e il motore (~0,5 GB).
 import { spawn, execSync } from 'node:child_process';
 import fs from 'node:fs'; import path from 'node:path'; import assert from 'node:assert/strict';
 const [exe, root, model] = process.argv.slice(2), dir = path.join(root, 'app');
-fs.mkdirSync(dir, { recursive: true }); fs.copyFileSync(exe, path.join(dir, 'StrataDesk.exe'));
+fs.mkdirSync(dir, { recursive: true }); fs.copyFileSync(exe, path.join(dir, 'LocalAIDesk.exe'));
 const env = { ...process.env, LOCALAPPDATA: path.join(root, 'local'), APPDATA: path.join(root, 'roaming'), STRATA_DESK_STOCK: path.join(root, 'nessuno'),
   WEBVIEW2_USER_DATA_FOLDER: path.join(root, 'wv'), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=19335' };
-const app = spawn(path.join(dir, 'StrataDesk.exe'), { env });
+const app = spawn(path.join(dir, 'LocalAIDesk.exe'), { env });
 const sleep = (ms) => new Promise((k) => setTimeout(k, ms));
 let ws, id = 0; const wait = new Map();
 const cdp = (method, params = {}) => new Promise((k) => { wait.set(++id, (d) => k(d.result)); ws.send(JSON.stringify({ id, method, params })); });

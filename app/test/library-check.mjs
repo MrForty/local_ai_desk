@@ -1,10 +1,10 @@
-// Prova la scheda Libreria nell'app vera con modelli finti. Uso: node library-check.mjs <StrataDesk.exe compilato> [screenshot.png]
+// Prova la scheda Libreria nell'app vera con modelli finti. Uso: node library-check.mjs <LocalAIDesk.exe compilato> [screenshot.png]
 // Gira in una cartella temporanea (anche per i modelli: STRATA_DESK_DATA). Legge il catalogo in rete, non scarica nulla.
 import { spawn, execSync } from 'node:child_process';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import assert from 'node:assert/strict';
 const here = import.meta.dirname, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'strata-lib-')), data = path.join(dir, 'data'), M = path.join(data, 'models', 'qwen4-35b-a3b');
 const w = (p, t) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, t); return p; };
-fs.copyFileSync(process.argv[2], path.join(dir, 'StrataDesk.exe'));
+fs.copyFileSync(process.argv[2], path.join(dir, 'LocalAIDesk.exe'));
 const ple = w(path.join(M, 'Qwen4-35B-A3B-PLE-Q4.gguf'), 'comune');
 const prof = (id, port) => {
   const g = w(path.join(M, id, 'm.gguf'), 'x'.repeat(5000)), c = w(path.join(dir, id + '.json'), JSON.stringify({ exe: process.execPath, args: ['--native', g, '--ple-gguf', ple, '--max-context', '32768'] }));
@@ -12,7 +12,7 @@ const prof = (id, port) => {
 };
 w(path.join(dir, 'profiles.json'), JSON.stringify({ profiles: [prof('uno', 18089), prof('due', 18089)] }));
 w(path.join(dir, 'settings.json'), JSON.stringify({ host: '127.0.0.1', port: 18088, api_key: '', last_profile: '', autostart_server: false, contexts: {}, engine: '' }));
-const app = spawn(path.join(dir, 'StrataDesk.exe'), { env: { ...process.env, STRATA_DESK_DATA: data, WEBVIEW2_USER_DATA_FOLDER: path.join(dir, 'wv'), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=19334' } });
+const app = spawn(path.join(dir, 'LocalAIDesk.exe'), { env: { ...process.env, STRATA_DESK_DATA: data, WEBVIEW2_USER_DATA_FOLDER: path.join(dir, 'wv'), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=19334' } });
 const sleep = (ms) => new Promise((k) => setTimeout(k, ms));
 let ws, id = 0; const wait = new Map();
 const cdp = (method, params = {}) => new Promise((k) => { wait.set(++id, (d) => k(d.result)); ws.send(JSON.stringify({ id, method, params })); });

@@ -1,10 +1,10 @@
-# Strata Desk 1.0.0
+# Local AI Desk 1.0.0
 
-App desktop per Windows (Tauri 2: backend in Rust, interfaccia HTML/JS/CSS) che carica, confronta e serve i modelli Qwen4-35B-A3B ottimizzati che girano sul motore Strata locale.
+App desktop per Windows (Tauri 2: backend in Rust, interfaccia HTML/JS/CSS) che carica, confronta e serve modelli AI locali: Qwen4-35B-A3B e NemoChonk sul motore Strata, Muse Glimmer su llama.cpp.
 
 ## Avvio e installazione
-- Avvia `C:\AI\qwen-studio\StrataDesk.exe`, oppure il collegamento **Strata Desk** sul Desktop.
-- In alternativa usa l'installer `dist\Strata Desk_1.0.0_x64-setup.exe`, che installa solo per l'utente corrente. La copia installata legge comunque `profiles.json` e `settings.json` da `C:\AI\qwen-studio`.
+- Avvia `C:\AI\qwen-studio\LocalAIDesk.exe`, oppure il collegamento **Local AI Desk** sul Desktop.
+- In alternativa usa l'installer `dist\Local AI Desk_1.0.0_x64-setup.exe`, che installa solo per l'utente corrente. La copia installata legge comunque `profiles.json` e `settings.json` da `C:\AI\qwen-studio`.
 - Requisiti: Windows 11, WebView2 (già presente), Strata in `C:\AI\strata-tuned` e i modelli in `C:\AI\Strata-data`.
 
 ## File
@@ -22,8 +22,15 @@ I profili sono divisi in **Originali** (IQ3_XXS, Compact, Balanced) e **Uncensor
 
 - **Carica / Passa a / Ferma**: il cambio di modello chiude l'intero albero di processi (`taskkill /T`), avvia il nuovo modello senza finestra console e aspetta che `/health` dica che è caricato. Se la porta 8080 è già occupata, il caricamento si ferma con un errore.
 - **Pre-check**: cerca Ollama, LM Studio, llama-server e gli altri processi che occupano la VRAM. «Chiudi» chiede sempre conferma e non tocca mai un processo Strata avviato da altri.
-- **Porte**: «Verifica porte» mostra chi occupa la porta del motore (8080) e quella del gateway (1234). «Chiudi» compare solo per i modelli avviati da Strata Desk, anche rimasti aperti dopo un crash: si riconoscono perché `server.py` usa un config in `runtime\`. Gli altri processi, compresi gli Strata avviati dai `.bat`, vengono solo mostrati. Se al caricamento la porta è tenuta da un modello rimasto aperto, l'app propone di chiuderlo e poi prosegue.
+- **Porte**: «Verifica porte» mostra chi occupa la porta del motore (8080) e quella del gateway (1234). «Chiudi» compare solo per i modelli avviati da Local AI Desk, anche rimasti aperti dopo un crash: si riconoscono perché `server.py` usa un config in `runtime\`. Gli altri processi, compresi gli Strata avviati dai `.bat`, vengono solo mostrati. Se al caricamento la porta è tenuta da un modello rimasto aperto, l'app propone di chiuderlo e poi prosegue.
 - Chiudendo la finestra viene fermato anche il modello.
+
+Fino al 21/12/2026 l'app si chiamava Strata Desk: exe, sorgenti e collegamento precedenti sono in `dist\pre-rename`. Restano con il vecchio nome l'identificatore `local.stratadesk.app` (conserva le chat salvate) e la cartella `%LOCALAPPDATA%\StrataDesk` usata sugli altri PC.
+
+### Modelli di riserva e cambio automatico
+Il gateway carica il profilo indicato nel campo `model` (id o alias), quindi in OpenCode basta scegliere il modello.
+- `muse-glimmer` (alias `muse`, `muse-glimmer-1.5`): llama-server tramite il ponte `C:\AI\muse-test\desk\server.py`. Dettagli in `C:\AI\muse-test\README.md`. Il monitor non mostra le statistiche di richiesta, perché llama-server scrive un log diverso. L'interruttore del ragionamento nella chat non ha effetto.
+- `nemochonk-compact` (alias `nemochonk`): vuole circa 25 GB di RAM libera. Dettagli in `C:\AI\nemochonk-test\README.md`.
 
 ## Contesto
 Per ogni profilo c'è un menu (32K / 64K / 128K / 256K) che mostra solo le taglie previste. Il tooltip riporta i tok/s attesi, dove sono noti.
@@ -76,6 +83,7 @@ Sorgenti in `ui\chat.js` e `ui\chat.css`; parti adattate dall'app ufficiale Stra
 - Markdown con tabelle, formule (KaTeX) e codice colorato (Prism). «Salva» scrive in Download senza sovrascrivere.
 - Sotto ogni risposta: tok/s, tempo al primo token, token e durata; in alto il contesto occupato. Tasti: Invio, Shift+Invio, Esc (ferma), Ctrl+N.
 - Prova automatica con un modello finto: `node app\test\chat-check.mjs <exe compilato con --features custom-protocol>`.
+- **Compito difficile** (casella accanto a «Ragionamento», più il numero di soluzioni 2–8, default 3; la scelta resta salvata insieme alle altre impostazioni della chat). Genera N risposte una dopo l'altra con semi diversi, scarta quelle troncate dal limite di token e tiene la più corta; se sono tutte troncate, tiene comunque la più corta. Durante l'attesa mostra «soluzione k/N» e il tempo che resta, stimato dalle soluzioni già finite. Sotto la risposta compare quale è stata tenuta, e le altre si possono aprire. L'attesa cresce in proporzione a N. Nel test su 300 compiti di codice (`C:\AI\probe\k8\bestofn_small.txt`) le risposte giuste salgono dal 69,8% al 71,6% con N=3, al 72,2% con N=4 e al 73,7% con N=8.
 
 ## Gateway OpenAI-compatibile (scheda Server)
 - Proxy di `/v1/*` verso Strata, con passthrough dello streaming SSE, CORS e log delle richieste con i tok/s di ciascuna. `/v1/models` restituisce il modello attivo e il suo `context_length`.
@@ -89,7 +97,7 @@ Sorgenti in `ui\chat.js` e `ui\chat.css`; parti adattate dall'app ufficiale Stra
   "provider": {
     "strata": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Strata Desk",
+      "name": "Local AI Desk",
       "options": { "baseURL": "http://127.0.0.1:1234/v1" },
       "models": { "qwen4-35b-a3b-gsq-rco-iq3_xxs": { "name": "Qwen4 35B A3B" } }
     }
@@ -101,6 +109,8 @@ Sorgenti in `ui\chat.js` e `ui\chat.css`; parti adattate dall'app ufficiale Stra
 
 **Altri client**: `OPENAI_BASE_URL=http://127.0.0.1:1234/v1`, `OPENAI_API_KEY=none`.
 
+**Best-of-N dal gateway** (spento per default: OpenCode e gli altri client non cambiano comportamento). Si attiva per singola richiesta `/v1/chat/completions` con `"best_of": N` nel body oppure con l'header `X-Best-Of: N` (2–8; i valori oltre 8 diventano 8). La regola è quella del «Compito difficile» della chat. Senza stream la risposta è il JSON della soluzione scelta, con `usage` uguale alla somma delle N e un campo `best_of` (`chosen` e, per ogni candidata, `tokens`, `finish_reason` e `seconds`). Con `stream: true` arrivano commenti SSE `: best-of k/N` che tengono viva la connessione, poi la risposta scelta in un unico chunk, il chunk finale e `usage` (se chiesto con `stream_options.include_usage`). Prova: `python app\test\bestof-check.py [modello]`.
+
 ## Libreria dei modelli (scheda Libreria)
 Sorgenti in `src-tauri\src\models.rs` e `models.py` (incluso nell'exe, scritto in `runtime\`) e in `ui\library.js`.
 - **Catalogo Strata**: si aggiorna ogni volta che apri la scheda, leggendo le tabelle dei modelli dall'ultima release di `Niko1221/Strata`. I sorgenti scaricati vengono solo letti, mai eseguiti. Senza rete mostra il catalogo della copia locale. «Consigliato» è il file più grande che sta tutto in VRAM.
@@ -111,12 +121,12 @@ Sorgenti in `src-tauri\src\models.rs` e `models.py` (incluso nell'exe, scritto i
 - Prova automatica con modelli finti: `node app\test\library-check.mjs <exe compilato>`.
 
 ## Questo PC: adattamento automatico al computer (scheda Questo PC)
-Sorgenti in `src-tauri\src\machine.rs`, `machine.py` e `install.ps1` (inclusi nell'exe, scritti in `runtime\`) e in `ui\machine.js`. Il lavoro lo fa Strata stesso: rilevamento, catalogo, installazione e messa a punto sono i suoi; Strata Desk sceglie e collega.
-- **Su un PC senza Strata**: «Installa Strata» esegue l'installer ufficiale della release v0.2.33 (circa 64 MB, controlla checksum e firma, va in `%LOCALAPPDATA%\Strata`, senza permessi di amministratore e senza toccare il PATH). Le cartelle di Strata Desk diventano `%LOCALAPPDATA%\StrataDesk` e le schede Libreria e Aggiornamenti, legate a `C:\AI\strata-tuned`, non compaiono.
+Sorgenti in `src-tauri\src\machine.rs`, `machine.py` e `install.ps1` (inclusi nell'exe, scritti in `runtime\`) e in `ui\machine.js`. Il lavoro lo fa Strata stesso: rilevamento, catalogo, installazione e messa a punto sono i suoi; Local AI Desk sceglie e collega.
+- **Su un PC senza Strata**: «Installa Strata» esegue l'installer ufficiale della release v0.2.33 (circa 64 MB, controlla checksum e firma, va in `%LOCALAPPDATA%\Strata`, senza permessi di amministratore e senza toccare il PATH). Le cartelle di Local AI Desk diventano `%LOCALAPPDATA%\StrataDesk` e le schede Libreria e Aggiornamenti, legate a `C:\AI\strata-tuned`, non compaiono.
 - **Rilevamento**: scheda video (NVIDIA prima, AMD sperimentale), VRAM, driver, RAM, processore e disco, dal lettore di Strata.
 - **Modello consigliato**: la versione ufficiale di Qwen4-35B-A3B (Unsloth o ISTA-DASLab, non le uncensored) più grande che sta tutta nella scheda, con 1,5 GiB di margine oltre ai pesi, purché la tabella PLE stia in RAM con 6 GB per il sistema. Se nessuna sta, Compact, che tiene in RAM la parte che non entra. Contesto iniziale 128K da 12 GB di VRAM in su, altrimenti 32K. **Il margine di 1,5 GiB è tarato solo su questa RTX 4060 Ti 16 GB** (`MARGIN_GIB` in `machine.py`). Le altre versioni restano scaricabili dall'elenco.
 - **Scarica e prepara**: usa il launcher di Strata (`Runner.run(start=False)`): motore per la scheda (circa 0,5 GB), modello, config; il lettore di immagini resta spento perché la chat non lo usa. Poi aggiunge il profilo `pc-<modello>` a `profiles.json` (il precedente resta in `profiles.json.bak`).
-- **Messa a punto**: `strata tune auto` sul config derivato del profilo, con il contesto scelto (circa 12-15 minuti, ferma e poi ricarica il modello attivo). Tiene solo un guadagno misurato, che `server.py` applica a ogni caricamento. Le messe a punto di Strata Desk stanno in `tuning\` (`STRATA_PRESET_DIR`), quindi gli avvii dai `.bat` non cambiano. «Disattiva» / «Riattiva» usano `strata presets off` / `apply`. Non vale per i profili Compact di `strata-q4-lite`.
+- **Messa a punto**: `strata tune auto` sul config derivato del profilo, con il contesto scelto (circa 12-15 minuti, ferma e poi ricarica il modello attivo). Tiene solo un guadagno misurato, che `server.py` applica a ogni caricamento. Le messe a punto di Local AI Desk stanno in `tuning\` (`STRATA_PRESET_DIR`), quindi gli avvii dai `.bat` non cambiano. «Disattiva» / «Riattiva» usano `strata presets off` / `apply`. Non vale per i profili Compact di `strata-q4-lite`.
 - Prova su un PC nuovo simulato (scarica davvero Strata e il motore): `node app\test\machine-check.mjs <exe compilato> <cartella di prova> [modello]`.
 
 ## Aggiornamenti di Strata (scheda Aggiornamenti)
@@ -141,8 +151,8 @@ Sorgenti in `src-tauri\src\machine.rs`, `machine.py` e `install.ps1` (inclusi ne
 cd C:\AI\qwen-studio\app\src-tauri
 cargo test --release
 cargo tauri build
-Copy-Item target\release\StrataDesk.exe C:\AI\qwen-studio\StrataDesk.exe -Force
-Copy-Item "target\release\bundle\nsis\Strata Desk_1.0.0_x64-setup.exe" C:\AI\qwen-studio\dist\ -Force
+Copy-Item target\release\LocalAIDesk.exe C:\AI\qwen-studio\LocalAIDesk.exe -Force
+Copy-Item "target\release\bundle\nsis\Local AI Desk_1.0.0_x64-setup.exe" C:\AI\qwen-studio\dist\ -Force
 ```
 I test unitari controllano i config derivati per ogni profilo reale e ogni taglia: flag del contesto presente una sola volta, nessuna flag dell'altro motore, extra applicati senza duplicati, `remove_args` rispettato e config originale identico.
 

@@ -11,6 +11,11 @@ http.createServer((q, r) => {
   let b = ''; q.on('data', (d) => b += d).on('end', async () => {
     const req = JSON.parse(b), last = req.messages.at(-1).content;
     const key = Object.keys(REPLY).find((k) => last.endsWith(k));
+    if (req.stream === false) { // best-of-N asks without stream: the length depends on the seed, "taglia" cuts seed%3==0
+      const n = 40 + (req.seed % 3) * 10, cut = last.endsWith('taglia') && req.seed % 3 === 0;
+      r.writeHead(200, { 'content-type': 'application/json' });
+      return r.end(JSON.stringify({ id: 'x', created: 1, model: 'finto', choices: [{ index: 0, message: { role: 'assistant', content: `SOLUZIONE seme ${req.seed % 3} lunga ${n}` }, finish_reason: cut ? 'length' : 'stop' }], usage: { prompt_tokens: 100, completion_tokens: cut ? 10 : n } }));
+    }
     const text = last.endsWith('lento') ? 'parola '.repeat(400) : key ? REPLY[key] : 'RICEVUTO ' + JSON.stringify(req.messages);
     r.writeHead(200, { 'content-type': 'text/event-stream' });
     const ev = (o) => Buffer.from(`data: ${JSON.stringify(o)}\n\n`);

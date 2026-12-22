@@ -1,17 +1,17 @@
-// Prova la chat nell'app vera con un modello finto. Uso: node chat-check.mjs <StrataDesk.exe compilato> [cartella screenshot]
+// Prova la chat nell'app vera con un modello finto. Uso: node chat-check.mjs <LocalAIDesk.exe compilato> [cartella screenshot]
 // Gira in una cartella temporanea, con porte e profilo browser propri: non tocca l'app installata.
 import { spawn, execSync } from 'node:child_process';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import assert from 'node:assert/strict';
 const here = import.meta.dirname, exe = process.argv[2], shots = process.argv[3];
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'strata-chat-')), w = (n, t) => { const p = path.join(dir, n); fs.writeFileSync(p, t); return p; };
-fs.copyFileSync(exe, path.join(dir, 'StrataDesk.exe'));
+fs.copyFileSync(exe, path.join(dir, 'LocalAIDesk.exe'));
 const cfg = w('cfg.json', JSON.stringify({ exe: process.execPath, args: ['--max-context', '32768'] }));
 w('profiles.json', JSON.stringify({ profiles: [{ id: 'finto', name: 'Modello finto', exe: process.execPath, args: [path.join(here, 'fake-model.mjs'), '--config', cfg, '--port', '18099'], cwd: dir, port: 18099, context: { default: 32768, choices: [32768], arg: '--max-context' } }] }));
 w('settings.json', JSON.stringify({ host: '127.0.0.1', port: 18098, api_key: '', last_profile: '', autostart_server: false, contexts: {}, engine: '' }));
 const txt = w('nota.txt', 'Il codice è perché-42.'), bin = w('foto.bin', Buffer.from([1, 0, 2, 0]));
 const stream = 'BT /F1 18 Tf 50 700 Td (Scadenza polizza 12 marzo) Tj ET';
 const pdf = w('polizza.pdf', `%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n4 0 obj<</Length ${stream.length}>>stream\n${stream}\nendstream endobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\ntrailer<</Root 1 0 R>>`);
-const start = () => spawn(path.join(dir, 'StrataDesk.exe'), { env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: path.join(dir, 'wv'), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=19333' } });
+const start = () => spawn(path.join(dir, 'LocalAIDesk.exe'), { env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: path.join(dir, 'wv'), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=19333' } });
 const sleep = (ms) => new Promise((k) => setTimeout(k, ms));
 let app, ws, id = 0; const wait = new Map();
 async function connect() {
@@ -69,6 +69,10 @@ try {
   await say('taglia'); assert(await js(`return !!${last}.querySelector('[data-m=more]')`)); ok('continua dopo il limite di token');
   await js(`document.querySelectorAll('.cb [data-cb=save]')[0].click()`); await sleep(500);
   const saved = (await js(`return $('c-note').textContent`)).replace('Salvato in ', ''); assert.match(fs.readFileSync(saved, 'utf8'), /return "ciao"/); fs.rmSync(saved); ok('salva il codice in Download');
+  await js(`$('c-hardn').value='3'; $('c-hardn').oninput(); $('c-hard').click()`); await say('difficile, taglia');
+  const bo = await js(`return ${last}.querySelector('.bo summary').textContent + ' | ' + ${last}.querySelector('.body').textContent + ' | ' + ${last}.querySelectorAll('.bo details').length`);
+  console.log('   ', bo); assert.match(bo, /soluzione \d di 3/); assert.match(bo, /troncata/); assert.match(bo, /seme 1 lunga 50/); assert.match(bo, /\| 2$/);
+  assert.equal(await js(`return JSON.parse(localStorage.getItem('cx-cfg')).hard`), true); await js(`$('c-hard').click()`); await shot('4-compito-difficile'); ok('compito difficile: scarta la troncata, tiene la più corta, mostra le scartate');
   await js(`$('clear-chat').click()`); await say('seconda chat'); await shot('3-elenco');
   assert.equal(await js(`return document.querySelectorAll('.cv').length`), 2);
 
