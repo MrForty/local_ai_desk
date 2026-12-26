@@ -71,6 +71,7 @@ Nei config di IQ3_XXS, Heretic, SC117 e dei due Balanced, `env` contiene `STRATA
 Si aggiorna ogni secondo e mostra:
 - VRAM, GPU (uso, temperatura, potenza), RAM di sistema, RAM dell'albero di processi del modello, CPU;
 - contesto attivo, expert in VRAM, hit rate della cache degli expert, prefill e tok/s dell'ultima richiesta;
+- token in ingresso e token generati da quando il programma è aperto, sommando chat e richieste dei client esterni (anche in streaming e con best-of-N), con il dettaglio per modello quando se ne usa più di uno. Il conteggio riparte da zero a ogni avvio del programma, non al cambio di modello. I valori sono quelli riportati dai server: una richiesta interrotta prima della fine compare come «senza conteggio». I confronti A/B e la messa a punto non sono inclusi;
 - grafico dei tok/s degli ultimi 2 minuti;
 - log completo (stdout del server più il log dell'engine), con ricerca, autoscroll e copia; il buffer tiene 5000 righe.
 

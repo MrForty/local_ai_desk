@@ -320,6 +320,7 @@ struct App {
     sys: Mutex<sysinfo::System>,
     http: reqwest::Client,
     upd: Mutex<update::Upd>,
+    tokens: Mutex<Tokens>,
 }
 type S = Arc<App>;
 
@@ -816,6 +817,118 @@ fn monitor_loop(s: S) {
     });
 }
 
+// ---------------------------------------------------------------- token count
+
+/// Tokens since the program started, one row per model. Only what the servers report: nothing is estimated.
+#[derive(Serialize)]
+struct Tokens {
+    since: String,
+    models: Vec<ModelTokens>,
+}
+
+#[derive(Default, Serialize)]
+struct ModelTokens {
+    name: String,
+    requests: u64,
+    input: u64,
+    cached: u64, // part of input the conversation cache already held
+    output: u64,
+    unreported: u64, // requests that ended without the input or the output count
+}
+
+/// Reads the counts from one answer as it passes by. They are added on drop, so an answer the client or the user
+/// interrupted is still seen (as unreported, when the server had not sent its counts yet).
+struct Meter {
+    s: S,
+    model: String,
+    sse: bool,
+    discard: bool,
+    buf: Vec<u8>,
+    input: Option<u64>,
+    cached: Option<u64>,
+    output: Option<u64>,
+}
+
+impl Meter {
+    fn new(s: &S, model: &str) -> Self {
+        Meter { s: s.clone(), model: model.to_string(), sse: false, discard: false, buf: Vec::new(), input: None, cached: None, output: None }
+    }
+
+    /// An error answer used no tokens and is not counted.
+    fn started(&mut self, r: &reqwest::Response) {
+        self.discard = !r.status().is_success();
+        self.sse = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
+    }
+
+    fn feed(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+        while let Some(i) = self.buf.iter().position(|b| self.sse && *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=i).collect();
+            self.read(&line);
+        }
+    }
+
+    fn read(&mut self, b: &[u8]) {
+        let txt = String::from_utf8_lossy(b);
+        let txt = txt.trim();
+        if txt.contains("\"usage\"") || txt.contains("\"timings\"") {
+            if let Ok(v) = serde_json::from_str::<Value>(txt.strip_prefix("data:").unwrap_or(txt)) {
+                self.absorb(&v);
+            }
+        }
+    }
+
+    fn absorb(&mut self, v: &Value) {
+        // chat/completions and messages, responses, the opening event of messages
+        if let Some(u) = [&v["usage"], &v["response"]["usage"], &v["message"]["usage"]].into_iter().find(|u| u.is_object()) {
+            let g = |k: &str| u[k].as_u64();
+            let read = g("cache_read_input_tokens");
+            // the messages API leaves the cached part out of input_tokens
+            let input = g("prompt_tokens").or_else(|| g("input_tokens").map(|i| i + g("cache_creation_input_tokens").unwrap_or(0) + read.unwrap_or(0)));
+            self.input = input.or(self.input);
+            self.cached = u["prompt_tokens_details"]["cached_tokens"].as_u64().or_else(|| u["input_tokens_details"]["cached_tokens"].as_u64()).or(read).or(self.cached);
+            // the opening event says 0 generated: not a count yet
+            if v["type"] != "message_start" {
+                self.output = g("completion_tokens").or_else(|| g("output_tokens")).or(self.output);
+            }
+        }
+        // llama-server sends usage in a stream only on request, its timings always; prompt_n leaves the cached part out
+        let t = &v["timings"];
+        if let (Some(n), Some(c)) = (t["prompt_n"].as_u64(), t["cache_n"].as_u64()) {
+            self.input = self.input.or(Some(n + c));
+            self.cached = self.cached.or(Some(c));
+        }
+        self.output = self.output.or(t["predicted_n"].as_u64());
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        if self.discard {
+            return;
+        }
+        let rest = std::mem::take(&mut self.buf);
+        self.read(&rest);
+        let mut t = self.s.tokens.lock().unwrap();
+        let i = t.models.iter().position(|m| m.name == self.model).unwrap_or_else(|| {
+            t.models.push(ModelTokens { name: self.model.clone(), ..Default::default() });
+            t.models.len() - 1
+        });
+        let m = &mut t.models[i];
+        m.requests += 1;
+        m.input += self.input.unwrap_or(0);
+        m.cached += self.cached.unwrap_or(0);
+        m.output += self.output.unwrap_or(0);
+        m.unreported += (self.input.is_none() || self.output.is_none()) as u64;
+    }
+}
+
+/// The endpoints that make the model write (not, for example, /v1/messages/count_tokens).
+fn generates(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    ["/completions", "/messages", "/responses"].iter().any(|e| p.ends_with(e))
+}
+
 // ---------------------------------------------------------------- settings
 
 fn save_settings_file(base: &Path, st: &Settings) {
@@ -878,6 +991,13 @@ impl Acc {
     }
 }
 
+/// (port, name, ready) of the model in use
+fn active_model(s: &App) -> (u16, String, bool) {
+    let m = s.model.lock().unwrap();
+    let (port, name) = m.profile.as_ref().map(|p| (p.port, p.name.clone())).unwrap_or_default();
+    (port, name, m.status == "ready")
+}
+
 async fn gw_handler(State(s): State<S>, req: Request) -> Response {
     let method = req.method().clone();
     let path = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
@@ -915,10 +1035,7 @@ async fn gw_handler(State(s): State<S>, req: Request) -> Response {
             }
         }
     }
-    let (port, ready) = {
-        let m = s.model.lock().unwrap();
-        (m.profile.as_ref().map(|p| p.port).unwrap_or(0), m.status == "ready")
-    };
+    let (port, name, ready) = active_model(&s);
     if !ready {
         gw_log(&s, format!("{peer} {method} {path} 503 (nessun modello pronto)"));
         return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": {"message": "no model loaded in Local AI Desk"}}));
@@ -928,7 +1045,7 @@ async fn gw_handler(State(s): State<S>, req: Request) -> Response {
         if let Ok(v) = serde_json::from_slice::<Value>(&body) {
             let n = best_of_n(&v, xbest.as_ref());
             if n >= 2 {
-                return gw_best_of(s.clone(), port, v, n, format!("{peer} {method} {path}")).await;
+                return gw_best_of(s.clone(), port, name, v, n, format!("{peer} {method} {path}")).await;
             }
         }
     }
@@ -940,14 +1057,20 @@ async fn gw_handler(State(s): State<S>, req: Request) -> Response {
         rb = rb.header(header::ACCEPT, a);
     }
     let acc = Arc::new(Mutex::new(Acc { t0: Instant::now(), first: None, deltas: 0, usage: None, server_tps: None, tail: String::new() }));
+    let mut meter = Meter::new(&s, &name);
+    meter.discard = method != axum::http::Method::POST || !generates(&path);
     match rb.send().await {
         Err(e) => {
+            meter.discard = true;
             gw_log(&s, format!("{peer} {method} {path} 502 {e}"));
             json_resp(StatusCode::BAD_GATEWAY, json!({"error": {"message": format!("upstream: {e}")}}))
         }
         Ok(r) => {
             let status = r.status();
             let rct = r.headers().get(header::CONTENT_TYPE).cloned();
+            if !meter.discard {
+                meter.started(&r);
+            }
             let a1 = acc.clone();
             let s2 = s.clone();
             let label = format!("{peer} {method} {path} {}", status.as_u16());
@@ -957,6 +1080,9 @@ async fn gw_handler(State(s): State<S>, req: Request) -> Response {
                 .inspect(move |c| {
                     if let Ok(b) = c {
                         a1.lock().unwrap().scan(b);
+                        if !meter.discard {
+                            meter.feed(b);
+                        }
                     }
                 })
                 .chain(futures_util::stream::once(async move {
@@ -996,7 +1122,7 @@ fn pick_best(c: &[Cand]) -> usize {
     (0..c.len()).min_by_key(|&i| (c[i].finish == "length", c[i].toks)).unwrap_or(0)
 }
 
-async fn best_of_run(http: &reqwest::Client, port: u16, body: &Value, n: u32, prog: impl Fn(u32, &[Cand])) -> Result<(Vec<Cand>, usize), String> {
+async fn best_of_run(s: &S, port: u16, name: &str, body: &Value, n: u32, prog: impl Fn(u32, &[Cand])) -> Result<(Vec<Cand>, usize), String> {
     let mut b = body.clone();
     let o = b.as_object_mut().ok_or("il corpo della richiesta non è un oggetto JSON")?;
     o.remove("best_of");
@@ -1009,12 +1135,19 @@ async fn best_of_run(http: &reqwest::Client, port: u16, body: &Value, n: u32, pr
         prog(k + 1, &c);
         b["seed"] = json!(seed0 + k as u64);
         let t = Instant::now();
-        let r = http.post(format!("http://127.0.0.1:{port}/v1/chat/completions")).header(header::CONTENT_TYPE, "application/json").body(b.to_string()).send().await.map_err(|e| e.to_string())?;
+        let mut meter = Meter::new(s, name);
+        let r = s.http.post(format!("http://127.0.0.1:{port}/v1/chat/completions")).header(header::CONTENT_TYPE, "application/json").body(b.to_string()).send().await.map_err(|e| {
+            meter.discard = true;
+            e.to_string()
+        })?;
+        meter.started(&r);
         if !r.status().is_success() {
             let code = r.status();
             return Err(format!("HTTP {code}: {}", r.text().await.unwrap_or_default()));
         }
         let resp: Value = serde_json::from_slice(&r.bytes().await.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        meter.absorb(&resp);
+        drop(meter);
         let ch = &resp["choices"][0];
         let finish = ch["finish_reason"].as_str().unwrap_or("").to_string();
         let toks = resp["usage"]["completion_tokens"].as_u64().unwrap_or_else(|| {
@@ -1049,7 +1182,7 @@ fn summed_usage(c: &[Cand]) -> Value {
 
 /// gateway side: answers as a normal chat completion (JSON, or SSE when the client asked for a stream),
 /// with usage = all N answers and a "best_of" summary; SSE comments keep the connection alive meanwhile
-async fn gw_best_of(s: S, port: u16, body: Value, n: u32, label: String) -> Response {
+async fn gw_best_of(s: S, port: u16, name: String, body: Value, n: u32, label: String) -> Response {
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let usage_chunk = body.pointer("/stream_options/include_usage").and_then(|v| v.as_bool()).unwrap_or(false);
     let t0 = Instant::now();
@@ -1057,7 +1190,7 @@ async fn gw_best_of(s: S, port: u16, body: Value, n: u32, label: String) -> Resp
     let s2 = s.clone();
     let tx2 = tx.clone();
     let job = tauri::async_runtime::spawn(async move {
-        let r = best_of_run(&s2.http, port, &body, n, |k, _| {
+        let r = best_of_run(&s2, port, &name, &body, n, |k, _| {
             let _ = tx2.send(format!(": best-of {}/{n}\n\n", k.min(n)));
         })
         .await;
@@ -1173,6 +1306,7 @@ fn get_state(s: tauri::State<'_, S>, since: u64) -> Value {
         "profile": prof.as_ref().map(|p| json!({"id": p.id, "name": p.name, "port": p.port, "expected_tps": p.expected_tps, "ctx": ctx})),
         "mon": *s.mon.lock().unwrap(),
         "stats": *s.stats.lock().unwrap(),
+        "tokens": *s.tokens.lock().unwrap(),
         "logs": logs, "next": next,
         "gw": {"running": g.handle.is_some(), "addr": g.addr, "error": g.error, "reqlog": g.reqlog.iter().rev().take(60).collect::<Vec<_>>()},
         "settings": *s.settings.lock().unwrap(),
@@ -1585,21 +1719,17 @@ fn server_stop(s: tauri::State<'_, S>) {
 #[tauri::command]
 async fn chat(s: tauri::State<'_, S>, body: Value, best_of: Option<u32>, on_event: Channel<String>) -> Result<(), String> {
     let s = s.inner().clone();
-    let (port, ready) = {
-        let m = s.model.lock().unwrap();
-        (m.profile.as_ref().map(|p| p.port).unwrap_or(0), m.status == "ready")
-    };
+    let (port, name, ready) = active_model(&s);
     if !ready {
         return Err("nessun modello pronto".into());
     }
-    let http = s.http.clone();
     let n = best_of.unwrap_or(1).min(8);
     let task = tauri::async_runtime::spawn(async move {
         if n >= 2 {
             // same events as a stream: progress first, then the chosen answer in one piece, its own usage (for the
             // context gauge) and the summary with the discarded answers
             let ev = on_event.clone();
-            let (c, b) = best_of_run(&http, port, &body, n, move |k, c| {
+            let (c, b) = best_of_run(&s, port, &name, &body, n, move |k, c| {
                 let _ = ev.send(json!({"best_of_progress": {"k": k.min(n), "n": n, "done": c.len(), "seconds": c.iter().map(|x| x.secs).sum::<f64>()}}).to_string());
             })
             .await?;
@@ -1608,13 +1738,19 @@ async fn chat(s: tauri::State<'_, S>, body: Value, best_of: Option<u32>, on_even
             let _ = on_event.send(json!({"usage": c[b].resp["usage"], "best_of": best_of_info(&c, b, true)}).to_string());
             return Ok(());
         }
-        let r = http
+        let mut meter = Meter::new(&s, &name);
+        let r = s
+            .http
             .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                meter.discard = true;
+                e.to_string()
+            })?;
+        meter.started(&r);
         if !r.status().is_success() {
             let code = r.status();
             return Err(format!("HTTP {code}: {}", r.text().await.unwrap_or_default()));
@@ -1622,7 +1758,9 @@ async fn chat(s: tauri::State<'_, S>, body: Value, best_of: Option<u32>, on_even
         let mut st = r.bytes_stream();
         let mut buf: Vec<u8> = Vec::new(); // bytes: a chunk can end in the middle of an accented letter
         while let Some(c) = st.next().await {
-            buf.extend_from_slice(&c.map_err(|e| e.to_string())?);
+            let c = c.map_err(|e| e.to_string())?;
+            meter.feed(&c);
+            buf.extend_from_slice(&c);
             while let Some(i) = buf.iter().position(|b| *b == b'\n') {
                 let line = String::from_utf8_lossy(&buf.drain(..=i).collect::<Vec<u8>>()).into_owned();
                 if let Some(d) = line.trim().strip_prefix("data:") {
@@ -1715,6 +1853,7 @@ fn new_state(base: PathBuf, settings: Settings) -> S {
         sys: Mutex::new(sysinfo::System::new()),
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
         upd: Mutex::new(update::Upd::default()),
+        tokens: Mutex::new(Tokens { since: now_hms(), models: Vec::new() }),
     })
 }
 
@@ -1765,6 +1904,47 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tokens counted for one answer, fed in 7-byte pieces: (input, cached, output, unreported).
+    fn metered(sse: bool, body: &str) -> (u64, u64, u64, u64) {
+        let s = new_state(std::env::temp_dir(), Settings::default());
+        let mut m = Meter::new(&s, "x");
+        m.sse = sse;
+        body.as_bytes().chunks(7).for_each(|b| m.feed(b));
+        drop(m);
+        let t = s.tokens.lock().unwrap();
+        assert_eq!((t.models.len(), t.models[0].requests), (1, 1));
+        let r = &t.models[0];
+        (r.input, r.cached, r.output, r.unreported)
+    }
+
+    #[test]
+    fn tokens_of_every_api() {
+        let strata = r#"{"choices":[{"delta":{}}],"usage":{"prompt_tokens":100,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":80}},"timings":{"prompt_n":20,"predicted_n":50}}"#;
+        assert_eq!(metered(false, strata), (100, 80, 50, 0));
+        // usage twice in a stream is still one request; an answer that talks about "usage" is not a count
+        let talk = r#"{"choices":[{"delta":{"content":"\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":9}"}}],"usage":null}"#;
+        assert_eq!(metered(true, &format!(": keep-alive\n\ndata: {talk}\n\ndata: {strata}\n\ndata: {strata}\n\ndata: [DONE]\n\n")), (100, 80, 50, 0));
+        // llama-server without include_usage: only the timings
+        assert_eq!(metered(true, "data: {\"choices\":[],\"timings\":{\"cache_n\":80,\"prompt_n\":20,\"predicted_n\":50}}\n\n"), (100, 80, 50, 0));
+        let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":0}}}"#;
+        let delta = r#"{"type":"message_delta","usage":{"input_tokens":1,"cache_creation_input_tokens":19,"cache_read_input_tokens":80,"output_tokens":50}}"#;
+        assert_eq!(metered(true, &format!("event: message_start\ndata: {start}\n\nevent: message_delta\ndata: {delta}\n\n")), (100, 80, 50, 0));
+        assert_eq!(metered(true, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":80},\"output_tokens\":50}}}\n\n"), (100, 80, 50, 0));
+        // interrupted: what is known is counted, the rest is reported as missing
+        assert_eq!(metered(true, &format!("data: {start}\n\n")), (100, 0, 0, 1));
+        assert_eq!(metered(true, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"), (0, 0, 0, 1));
+    }
+
+    #[test]
+    fn only_generating_endpoints_are_counted() {
+        for p in ["/v1/chat/completions", "/v1/completions?x=1", "/v1/messages", "/v1/responses"] {
+            assert!(generates(p), "{p}");
+        }
+        for p in ["/v1/messages/count_tokens", "/v1/embeddings", "/v1/responses/abc/cancel"] {
+            assert!(!generates(p), "{p}");
+        }
+    }
 
     const SIZES: [u64; 4] = [32768, 65536, 131072, 262144];
 

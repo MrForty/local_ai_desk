@@ -195,12 +195,25 @@ function render() {
   $('m-dec').textContent = s.decode_tps ? `${s.decode_tps.toFixed(1)} tok/s` : '–';
   const pre = s.prefill_ms ? `prefill ${s.prompt_tokens - s.prompt_reused}/${s.prompt_tokens} tok in ${s.prefill_ms} ms (${s.prefill_tps.toFixed(0)} tok/s)` : s.prompt_tokens ? `prompt ${s.prompt_tokens} tok` : '';
   $('m-pre').textContent = s.gen_tokens || s.prompt_tokens ? `${pre} · ${s.gen_tokens} generati${s.drafts ? ' · draft ' + s.drafts : ''}` : '';
+  renderTokens(S.tokens);
   if ($('tab-monitor').classList.contains('active')) { renderLog(); drawChart(); }
   renderJob();
   renderServer();
   renderUpdate();
   renderLibrary();
   renderMachine();
+}
+
+// tokens since the program started: chat and gateway, as the servers report them
+const fmtTok = (n) => n.toLocaleString('it-IT', { useGrouping: 'always' });
+function renderTokens({ since, models }) {
+  const sum = (k) => models.reduce((a, m) => a + m[k], 0), miss = sum('unreported'), n = sum('requests');
+  $('m-tin').textContent = fmtTok(sum('input'));
+  $('m-tin2').textContent = (sum('cached') ? `${fmtTok(sum('cached'))} già in cache · ` : '') + `dalle ${since.slice(0, 5)}`;
+  $('m-tout').textContent = fmtTok(sum('output'));
+  $('m-tout2').textContent = `${fmtTok(n)} ${n === 1 ? 'richiesta' : 'richieste'}` + (miss ? ` · ${fmtTok(miss)} senza conteggio` : '');
+  $('m-tok').classList.toggle('hidden', models.length < 2);
+  $('m-tok-rows').innerHTML = models.map((m) => `<tr><td>${esc(m.name)}</td><td>${fmtTok(m.input)}</td><td>${fmtTok(m.cached)}</td><td>${fmtTok(m.output)}</td><td>${fmtTok(m.requests)}${m.unreported ? ` (${fmtTok(m.unreported)} senza conteggio)` : ''}</td></tr>`).join('');
 }
 
 // ---------------------------------------------------------------- chart
