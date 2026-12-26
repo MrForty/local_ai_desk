@@ -360,8 +360,99 @@ fn hidden(cmd: &str) -> Command {
     c
 }
 
-fn kill_tree(pid: u32) {
-    let _ = hidden("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn TerminateProcess(h: isize, code: u32) -> i32;
+    fn CloseHandle(h: isize) -> i32;
+}
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtSuspendProcess(h: isize) -> i32;
+    fn NtResumeProcess(h: isize) -> i32;
+}
+const PROCESS_TERMINATE: u32 = 0x0001;
+const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+
+/// Opens `pid` with `access` and runs `f` on the handle.
+fn with_process<T>(pid: u32, access: u32, f: impl FnOnce(isize) -> T) -> std::io::Result<T> {
+    unsafe {
+        let h = OpenProcess(access, 0, pid);
+        if h == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let r = f(h);
+        CloseHandle(h);
+        Ok(r)
+    }
+}
+
+/// Not taskkill: that needs more rights than ending a process does, so it is refused by programs started as
+/// administrator, and it ends children first, which gives a supervisor (the Ollama tray app) time to start them again.
+fn terminate(pid: u32) -> std::io::Result<()> {
+    with_process(pid, PROCESS_TERMINATE, |h| if unsafe { TerminateProcess(h, 1) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) })?
+}
+
+fn list_processes() -> sysinfo::System {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::nothing());
+    sys
+}
+
+/// Ends `root` and all its descendants, parents first, and checks that they are gone. Looks again until nothing is
+/// left, for the children started meanwhile.
+fn kill_tree(root: u32) -> Result<(), String> {
+    let me = std::process::id();
+    let mut tree = vec![];
+    let t = Instant::now();
+    loop {
+        let sys = list_processes();
+        let procs = sys.processes();
+        if tree.is_empty() && !procs.contains_key(&sysinfo::Pid::from_u32(root)) {
+            return Ok(());
+        }
+        for p in tree.clone().into_iter().chain([root]) {
+            for x in proc_tree(procs, p) {
+                if x != me && !tree.contains(&x) {
+                    tree.push(x);
+                }
+            }
+        }
+        let alive: Vec<u32> = tree.iter().copied().filter(|p| procs.contains_key(&sysinfo::Pid::from_u32(*p))).collect();
+        if alive.is_empty() {
+            return Ok(());
+        }
+        let mut denied = None;
+        for &p in &alive {
+            if let Err(e) = terminate(p) {
+                denied = Some((p, e));
+            }
+        }
+        if t.elapsed() > Duration::from_secs(5) {
+            let name = |p: u32| procs.get(&sysinfo::Pid::from_u32(p)).map(|x| x.name().to_string_lossy().to_string()).unwrap_or_default();
+            return Err(match denied {
+                Some((p, e)) => format!("{} (pid {p}) non si chiude: {e}", name(p)),
+                None => format!("{} (pid {}) è ancora aperto", name(alive[0]), alive[0]),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Freezes `root` and its descendants, or lets them go on. Parents first: a frozen parent starts nothing new.
+fn suspend_tree(root: u32, on: bool) {
+    let mut done = HashSet::new();
+    loop {
+        let sys = list_processes();
+        let new: Vec<u32> = proc_tree(sys.processes(), root).into_iter().filter(|p| !done.contains(p)).collect();
+        if new.is_empty() {
+            return;
+        }
+        for p in new {
+            let _ = with_process(p, PROCESS_SUSPEND_RESUME, |h| unsafe { if on { NtSuspendProcess(h) } else { NtResumeProcess(h) } });
+            done.insert(p);
+        }
+    }
 }
 
 fn port_free(port: u16) -> bool {
@@ -398,21 +489,24 @@ fn is_desk_model(cmd: &[String], base: &Path) -> bool {
     is_server_py(cmd) && cfg.and_then(|c| Path::new(c).parent()).is_some_and(|d| norm(d) == norm(&base.join("runtime")))
 }
 
-/// `root` and all its descendants.
-fn proc_tree(procs: &HashMap<sysinfo::Pid, sysinfo::Process>, root: u32) -> HashSet<u32> {
-    let mut tree = HashSet::from([root]);
-    // children appear after parents in no guaranteed order: iterate to a fixpoint
-    loop {
-        let before = tree.len();
+/// `root` and all its descendants, parents before children. A "parent" younger than its child is another program that
+/// got the pid of the real, dead one.
+fn proc_tree(procs: &HashMap<sysinfo::Pid, sysinfo::Process>, root: u32) -> Vec<u32> {
+    let mut tree = vec![root];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = sysinfo::Pid::from_u32(tree[i]);
+        let born = procs.get(&parent).map(|p| p.start_time()).unwrap_or(0);
         for (p, pr) in procs {
-            if pr.parent().is_some_and(|x| tree.contains(&x.as_u32())) {
-                tree.insert(p.as_u32());
+            // 0: Windows did not say
+            let ours = pr.parent() == Some(parent) && (pr.start_time() == 0 || pr.start_time() >= born);
+            if ours && !tree.contains(&p.as_u32()) {
+                tree.push(p.as_u32());
             }
         }
-        if tree.len() == before {
-            return tree;
-        }
+        i += 1;
     }
+    tree
 }
 
 /// GET /health on the engine port: Some(true) once the model is loaded.
@@ -566,8 +660,10 @@ fn stop_model_inner(s: &App) {
         (m.child.take(), port)
     };
     if let Some(mut c) = child {
-        push_log(s, format!("[desk] stop: taskkill /T pid {}", c.id()));
-        kill_tree(c.id());
+        push_log(s, format!("[desk] chiudo il modello (pid {})", c.id()));
+        if let Err(e) = kill_tree(c.id()) {
+            push_log(s, format!("[desk] errore: {e}"));
+        }
         let _ = c.wait();
         if let Some(p) = port {
             let t = Instant::now();
@@ -629,7 +725,7 @@ fn load_model_blocking(s: S, p: Profile, ctx: u64) {
         let mut m = s.model.lock().unwrap();
         if m.gen != gen {
             drop(m);
-            kill_tree(pid);
+            let _ = kill_tree(pid);
             return;
         }
         m.child = Some(child);
@@ -1233,6 +1329,23 @@ struct Proc {
     vram_mib: Option<u64>,
     ram_mib: u64,
     closable: bool,
+    /// part of the model loaded by this window
+    ours: bool,
+    /// the program of this list that started it and would start it again: closing one closes that one too
+    root: u32,
+}
+
+/// Highest ancestor of `pid` reachable through programs of the same list.
+fn top_of(pid: u32, listed: &HashMap<u32, Option<u32>>) -> u32 {
+    let mut top = pid;
+    // bounded: reused pids could make a loop
+    for _ in 0..listed.len() {
+        match listed.get(&top).copied().flatten() {
+            Some(p) if p != pid && listed.contains_key(&p) => top = p,
+            _ => break,
+        }
+    }
+    top
 }
 
 fn precheck_inner(s: &App) -> Vec<Proc> {
@@ -1251,8 +1364,9 @@ fn precheck_inner(s: &App) -> Vec<Proc> {
     let mut sys = s.sys.lock().unwrap();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let procs = sys.processes();
-    let ours = if ours_root != 0 { proc_tree(procs, ours_root) } else { HashSet::new() };
+    let ours = if ours_root != 0 { proc_tree(procs, ours_root) } else { vec![] };
     let mut out = vec![];
+    let mut parents = HashMap::new();
     for (p, pr) in procs {
         let pid = p.as_u32();
         if pid == std::process::id() {
@@ -1285,7 +1399,16 @@ fn precheck_inner(s: &App) -> Vec<Proc> {
             ram_mib: pr.memory() >> 20,
             // never offer to close a Strata engine that this app did not start
             closable: !is_ours && kind != "Strata",
+            ours: is_ours,
+            root: pid,
         });
+        if !is_ours && !["Strata", "usa VRAM"].contains(&kind) {
+            let parent = pr.parent().and_then(|x| procs.get(&x).map(|y| (x, y))).filter(|(_, y)| pr.start_time() == 0 || y.start_time() <= pr.start_time());
+            parents.insert(pid, parent.map(|(x, _)| x.as_u32()));
+        }
+    }
+    for p in &mut out {
+        p.root = top_of(p.pid, &parents);
     }
     out.sort_by(|a, b| b.ram_mib.cmp(&a.ram_mib));
     out
@@ -1297,22 +1420,37 @@ async fn precheck(s: tauri::State<'_, S>) -> Result<Vec<Proc>, String> {
     tauri::async_runtime::spawn_blocking(move || precheck_inner(&s)).await.map_err(|e| e.to_string())
 }
 
+/// Closes a program of the pre-check list with the one that started it, then makes sure that it does not come back.
+fn close_listed(s: &App, pid: u32) -> Result<(), String> {
+    let list = precheck_inner(s);
+    let p = list.iter().find(|p| p.pid == pid).ok_or("questo processo non è più aperto")?;
+    if !p.closable {
+        return Err("processo non chiudibile da qui".into());
+    }
+    let root = list.iter().find(|x| x.pid == p.root).unwrap_or(p);
+    push_log(s, format!("[desk] chiudo {} (pid {}) su richiesta", root.name, root.pid));
+    kill_tree(root.pid)?;
+    let before: HashSet<u32> = list.iter().map(|x| x.pid).collect();
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(500));
+        let sys = list_processes();
+        for (id, pr) in sys.processes() {
+            let name = pr.name().to_string_lossy();
+            if before.contains(&id.as_u32()) || !list.iter().any(|x| x.root == p.root && x.name.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            let by = pr.parent().and_then(|x| sys.process(x)).map(|x| format!("{} (pid {})", x.name().to_string_lossy(), x.pid())).unwrap_or_else(|| "un programma già chiuso".into());
+            return Err(format!("{name} è stato chiuso ma è ripartito con pid {id}: lo ha riavviato {by}. Chiudi prima quel programma."));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn kill_process(s: tauri::State<'_, S>, pid: u32) -> Result<(), String> {
     let s = s.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let list = precheck_inner(&s);
-        match list.iter().find(|p| p.pid == pid) {
-            Some(p) if p.closable => {
-                push_log(&s, format!("[desk] chiudo {} (pid {pid}) su richiesta", p.name));
-                kill_tree(pid);
-                Ok(())
-            }
-            _ => Err("processo non chiudibile da qui".into()),
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || close_listed(&s, pid).inspect_err(|e| push_log(&s, format!("[desk] errore: {e}")))).await.map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize, Clone)]
@@ -1398,7 +1536,8 @@ async fn close_port(s: tauri::State<'_, S>, port: u16, pid: u32) -> Result<(), S
         if u.active {
             stop_model_inner(&s);
         } else {
-            kill_tree(pid);
+            // the server and the engine it started; its own launcher (venv python) ends with it
+            kill_tree(pid)?;
         }
         let t = Instant::now();
         while !port_free(port) {
@@ -1539,6 +1678,17 @@ fn save_download(app: tauri::AppHandle, name: String, text: String) -> Result<St
     Err("troppi file con lo stesso nome".into())
 }
 
+/// The window was asked to close while a job was running and the user was asked too.
+static QUIT_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn quit(app: tauri::AppHandle, yes: bool) {
+    QUIT_ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
+    if yes {
+        app.exit(0);
+    }
+}
+
 #[tauri::command]
 fn lan_ips() -> Vec<String> {
     // the local address used for outbound traffic, i.e. the LAN IP to give to other machines
@@ -1585,9 +1735,20 @@ fn main() {
             }
             Ok(())
         })
+        .on_window_event(|w, ev| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                // a second request closes anyway: the page may not be answering
+                if update::running(w.state::<S>().inner()) && !QUIT_ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    api.prevent_close();
+                    if let Some(v) = w.get_webview_window(w.label()) {
+                        let _ = v.eval("askQuit()");
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
-            get_state, list_profiles, set_context, load_model, stop_model, precheck, kill_process, check_ports, close_port, save_settings, server_start, server_stop, chat, chat_stop, open_url, save_download, lan_ips,
-            update::update_overview, update::update_check, update::update_build, update::update_bench, update::update_cancel, update::update_activate,
+            get_state, list_profiles, set_context, load_model, stop_model, precheck, kill_process, check_ports, close_port, save_settings, server_start, server_stop, chat, chat_stop, open_url, save_download, lan_ips, quit,
+            update::update_overview, update::update_check, update::update_build, update::update_bench, update::update_cancel, update::update_pause, update::update_dismiss, update::update_remove, update::update_activate,
             models::models_overview, models::models_catalog, models::models_search, models::models_inspect, models::models_plan, models::models_install, models::models_delete,
             machine::machine_overview, machine::machine_setup, machine::machine_install, machine::machine_tune, machine::machine_tune_switch
         ])
@@ -1615,6 +1776,66 @@ mod tests {
         let p = load_profiles(Path::new(DEFAULT_BASE));
         assert!(!p.is_empty(), "profiles.json not found in {DEFAULT_BASE}");
         p
+    }
+
+    /// A stand-in for the Ollama tray app: starts a child and starts it again whenever it ends.
+    fn supervisor() -> (Child, impl Fn() -> Vec<u32>) {
+        let c = hidden("powershell").args(["-NoProfile", "-Command", "while($true){ Start-Process ping -ArgumentList '-n','600','127.0.0.1' -NoNewWindow -Wait }"]).stdout(Stdio::null()).spawn().unwrap();
+        let root = c.id();
+        let pings = move || {
+            let sys = list_processes();
+            proc_tree(sys.processes(), root).into_iter().filter(|p| sys.process(sysinfo::Pid::from_u32(*p)).is_some_and(|x| x.name().to_string_lossy().eq_ignore_ascii_case("ping.exe"))).collect::<Vec<_>>()
+        };
+        (c, pings)
+    }
+
+    fn wait_for(what: &str, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn kill_tree_beats_a_supervisor() {
+        let (mut c, pings) = supervisor();
+        wait_for("child", || !pings().is_empty());
+        let first = pings();
+        // the reported fault: ending only the child gets it back with another pid
+        kill_tree(first[0]).unwrap();
+        wait_for("child started again", || pings().iter().any(|p| *p != first[0]));
+        kill_tree(c.id()).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(pings().is_empty());
+        let _ = c.wait();
+        assert!(kill_tree(c.id()).is_ok(), "already closed is not an error");
+    }
+
+    #[test]
+    fn suspended_tree_stops_and_goes_on() {
+        let f = std::env::temp_dir().join(format!("desk-pause-{}", std::process::id()));
+        let mut c = hidden("cmd").args(["/d", "/c", "powershell", "-NoProfile", "-Command", &format!("while($true){{ Add-Content '{}' x; Start-Sleep -Milliseconds 50 }}", f.display())]).spawn().unwrap();
+        let len = || std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+        wait_for("writes", || len() > 0);
+        suspend_tree(c.id(), true);
+        let a = len();
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(len(), a, "still running while paused");
+        suspend_tree(c.id(), false);
+        wait_for("goes on", || len() > a);
+        suspend_tree(c.id(), true);
+        kill_tree(c.id()).unwrap(); // a paused job can be stopped
+        let _ = c.wait();
+        let _ = std::fs::remove_file(&f);
+    }
+
+    /// ollama.exe leads to its tray app, a llama-server started by Ollama too; unrelated programs lead to themselves.
+    #[test]
+    fn the_program_that_restarts_it_is_found() {
+        let l = HashMap::from([(10, Some(1)), (20, Some(10)), (30, Some(20)), (40, Some(2)), (50, None)]);
+        assert_eq!([10, 20, 30, 40, 50, 60].map(|p| top_of(p, &l)), [10, 10, 10, 40, 50, 60]);
+        assert_eq!(top_of(1, &HashMap::from([(1, Some(2)), (2, Some(1))])), 2);
     }
 
     #[test]

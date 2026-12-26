@@ -20,8 +20,9 @@ I launcher `C:\AI\run-qwen4-*.bat` e i config in `C:\AI\strata-tuned\terminal` n
 ## Profili
 I profili sono divisi in **Originali** (IQ3_XXS, Compact, Balanced) e **Uncensored** (id `unc-*`, con badge). L'app rilegge `profiles.json` ogni 10 s e segnala in rosso i percorsi che mancano (exe, cwd, config, file del modello).
 
-- **Carica / Passa a / Ferma**: il cambio di modello chiude l'intero albero di processi (`taskkill /T`), avvia il nuovo modello senza finestra console e aspetta che `/health` dica che è caricato. Se la porta 8080 è già occupata, il caricamento si ferma con un errore.
+- **Carica / Passa a / Ferma**: il cambio di modello chiude l'intero albero di processi (prima chi li ha avviati, così nessuno riparte), avvia il nuovo modello senza finestra console e aspetta che `/health` dica che è caricato. Se la porta 8080 è già occupata, il caricamento si ferma con un errore.
 - **Pre-check**: cerca Ollama, LM Studio, llama-server e gli altri processi che occupano la VRAM. «Chiudi» chiede sempre conferma e non tocca mai un processo Strata avviato da altri.
+- **Chiusura di Ollama, LM Studio e llama-server**: `ollama app.exe` riavvia `ollama.exe` appena questo si chiude, con un nuovo pid. Il Pre-check raggruppa i processi sotto il programma che li tiene aperti e «Chiudi tutto» lo ferma per primo. Poi controlla per 3 secondi che nulla riparta; se succede, o se Windows rifiuta la chiusura, l'app lo dice.
 - **Porte**: «Verifica porte» mostra chi occupa la porta del motore (8080) e quella del gateway (1234). «Chiudi» compare solo per i modelli avviati da Local AI Desk, anche rimasti aperti dopo un crash: si riconoscono perché `server.py` usa un config in `runtime\`. Gli altri processi, compresi gli Strata avviati dai `.bat`, vengono solo mostrati. Se al caricamento la porta è tenuta da un modello rimasto aperto, l'app propone di chiuderlo e poi prosegue.
 - Chiudendo la finestra viene fermato anche il modello.
 
@@ -132,10 +133,13 @@ Sorgenti in `src-tauri\src\machine.rs`, `machine.py` e `install.ps1` (inclusi ne
 ## Aggiornamenti di Strata (scheda Aggiornamenti)
 - **Controlla aggiornamenti** legge le release di `Niko1221/Strata` su GitHub e mostra quelle più recenti della build originale (`C:\AI\strata-tuned`), con le note.
 - **Installa** crea `C:\AI\strata-versions\<versione>`, scarica i sorgenti, prova ad applicare le modifiche locali di `strata-tuned` (se non si applicano usa i sorgenti ufficiali e lo segnala) e compila con le stesse opzioni di `build-sm89.bat` e `build-q4lite-sm89.bat`. Se si interrompe, «Riprendi» continua.
+- **Barra delle attività**: installazioni, confronti, download e messe a punto compaiono in una sola barra sotto le schede, sempre visibile, con Dettagli, Pausa / Riprendi e Ferma. Un'installazione fermata o interrotta riprende da dove era arrivata, anche dopo il riavvio dell'app, oppure si elimina. Se chiudi la finestra durante un lavoro, l'app chiede conferma. Il log completo è in `runtime\activity.log`.
+- **Aggiungi Compact**: compila il solo motore Compact per una versione installata che ne è priva.
 - **Confronta** carica il profilo scelto 4 volte (originale, nuova, nuova, originale), con gli stessi 3 prompt ripetuti 3 volte per caricamento, e salva la media geometrica delle mediane per prompt in `strata-desk.json` nella cartella della versione.
 - **Attiva / Ripristina** cambia solo `engine` in `settings.json`: al caricamento successivo il config derivato in `runtime\` punta all'altra cartella. `strata-tuned`, i suoi config e `profiles.json` non vengono mai modificati.
 - Se una versione non ha il motore Compact compilato, quei profili restano sull'originale. L'ambiente Python è quello di `strata-tuned`: se `requirements.txt` cambia, la scheda lo segnala.
-- Per eliminare una versione, ripristina l'originale e cancella la sua cartella.
+- **Elimina** cancella la cartella di una versione, dopo una conferma. Non è possibile per la versione attiva o in uso.
+- Prova automatica con cartelle e processi finti: `node app\test\job-check.mjs <exe compilato>`.
 
 ## Prestazioni misurate su questo PC (RTX 4060 Ti 16 GB, 14/12/2026)
 | Profilo | Contesto | Pronto in | Decode (codice, circa 1000–1400 token) | TTFT |

@@ -66,7 +66,7 @@ pub async fn models_plan(s: tauri::State<'_, S>, id: String) -> Result<Value, St
 #[tauri::command]
 pub fn models_install(s: tauri::State<'_, S>, spec: Value, name: String) -> Result<(), String> {
     let name: String = name.chars().take(90).collect();
-    update::start(&s, format!("scarico {name}"), false, move |s| {
+    update::start(&s, format!("scarico {name}"), update::Kind::Work, "", move |s| {
         let c = helper(&s.base, &["install", &spec.to_string()])?;
         update::run_logged(s, c)
     })
@@ -82,7 +82,7 @@ fn in_use(m: &Model, id: &str) -> Result<(), String> {
 #[tauri::command]
 pub fn models_delete(s: tauri::State<'_, S>, id: String) -> Result<(), String> {
     in_use(&s.model.lock().unwrap(), &id)?;
-    update::start(&s, format!("elimino {id}"), false, move |s| {
+    update::start(&s, format!("elimino {id}"), update::Kind::Fixed, "", move |s| {
         // held until the files are gone: no load of this profile can start in between
         let m = s.model.lock().unwrap();
         in_use(&m, &id)?;
