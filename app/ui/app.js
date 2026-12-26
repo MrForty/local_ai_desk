@@ -15,7 +15,7 @@ let gwModel = '';
 
 // ---------------------------------------------------------------- tabs
 document.querySelectorAll('.tabs button').forEach((b) => b.onclick = () => {
-  document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('active', x === b));
+  document.querySelectorAll('.tabs button').forEach((x) => { x.classList.toggle('active', x === b); if (x === b) x.setAttribute('aria-current', 'page'); else x.removeAttribute('aria-current'); });
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === 'tab-' + b.dataset.tab));
   if (b.dataset.tab === 'update') refreshUpdate();
   if (b.dataset.tab === 'library') openLibrary();
@@ -36,7 +36,7 @@ function profCard(p, cur, st, busy) {
   const bad = p.missing?.length > 0;
   let btns;
   if (active && busy) btns = `<button class="btn ghost" data-stop>Ferma</button>`;
-  else btns = `<button class="btn" data-load="${p.id}" ${bad ? 'disabled title="percorsi mancanti"' : ''}>${busy ? 'Passa a' : 'Carica'}</button>`;
+  else btns = `<button class="btn" data-load="${p.id}" ${bad ? 'disabled title="percorsi mancanti"' : loadingId ? 'disabled' : ''}>${loadingId === p.id ? 'Controllo…' : busy ? 'Passa a' : 'Carica'}</button>`;
   const ch = p.context?.choices || [];
   const sel = `<select class="ctx" data-ctx="${p.id}" title="Contesto (${esc(p.context?.arg || '')})" ${ch.length < 2 ? 'disabled' : ''}>` +
     ch.map((c) => { const e = p.context?.expected_tps?.[c]; return `<option value="${c}" ${c === p.selected_ctx ? 'selected' : ''} ${e ? `title="${esc(e)} tok/s"` : ''}>${fmtCtx(c)}${e ? ' · ' + esc(String(e).split(' ')[0]) + ' tok/s' : ''}</option>`; }).join('') + '</select>';
@@ -56,8 +56,14 @@ function renderProfiles() {
     return list.length ? `<h4 class="grp">${title}</h4>` + list.map((p) => profCard(p, cur, st, busy)).join('') : '';
   }).join('');
   $('profiles').querySelectorAll('[data-load]').forEach((b) => b.onclick = () => loadProfile(b.dataset.load));
-  $('profiles').querySelectorAll('[data-stop]').forEach((b) => b.onclick = () => invoke('stop_model'));
+  $('profiles').querySelectorAll('[data-stop]').forEach((b) => b.onclick = () => stopModel(b));
   $('profiles').querySelectorAll('[data-ctx]').forEach((s) => s.onchange = () => changeCtx(s.dataset.ctx, +s.value, s));
+}
+
+async function stopModel(b) {
+  b.disabled = true; b.textContent = 'Fermo…';
+  try { await invoke('stop_model'); } catch (e) { alert(e); }
+  lastProfKey = '';
 }
 
 async function changeCtx(id, ctx, el) {
@@ -80,16 +86,24 @@ let lastProfKey = '';
 
 async function runPrecheck() {
   $('precheck').innerHTML = '<span class="muted">controllo…</span>';
-  const list = await invoke('precheck');
+  let list;
+  try { list = await invoke('precheck'); } catch (e) { $('precheck').textContent = String(e); return []; }
   if (!list.length) { $('precheck').innerHTML = '<span style="color:var(--ok)">Nessun Ollama / LM Studio / llama-server / altro processo LLM trovato.</span>'; return list; }
-  $('precheck').innerHTML = list.map((p) => `<div class="pc-item"><span class="k">${esc(p.kind)}</span>
+  // a program that another one of the list keeps alive goes under it: only the one on top can really be closed
+  const kids = (p) => list.filter((x) => x.root === p.pid && x !== p), tops = list.filter((p) => p.root === p.pid);
+  const row = (p, kid) => `<div class="pc-item ${kid ? 'kid' : ''}"><span class="k">${esc(p.kind)}</span>
     <span class="grow">${esc(p.name)} <span class="muted">pid ${p.pid} · RAM ${p.ram_mib} MiB${p.vram_mib != null ? ` · VRAM ${p.vram_mib} MiB` : ''}</span></span>
-    ${p.closable ? `<button class="btn danger sm" data-kill="${p.pid}" data-name="${esc(p.name)}">Chiudi</button>` : '<span class="muted small">non gestito da qui</span>'}</div>`).join('');
+    ${kid ? '<span class="muted small">si chiude con quello sopra</span>' : p.closable ? `<button class="btn danger sm" data-kill="${p.pid}">${kids(p).length ? 'Chiudi tutto' : 'Chiudi'}</button>`
+      : p.ours ? '<button class="btn ghost sm" data-ours>Ferma il modello</button>' : '<span class="muted small">avviato fuori dal programma</span>'}</div>`;
+  $('precheck').innerHTML = tops.map((p) => row(p, false) + kids(p).map((x) => row(x, true)).join('')).join('');
   $('precheck').querySelectorAll('[data-kill]').forEach((b) => b.onclick = async () => {
-    if (!confirm(`Chiudere ${b.dataset.name} (pid ${b.dataset.kill}) e i suoi processi figli?`)) return;
-    try { await invoke('kill_process', { pid: +b.dataset.kill }); } catch (e) { alert(e); }
-    setTimeout(runPrecheck, 800);
+    const p = tops.find((x) => x.pid === +b.dataset.kill), more = kids(p);
+    if (!confirm(`Chiudere ${p.name} (pid ${p.pid})?` + (more.length ? `\n\nSi chiudono anche:\n${more.map((x) => `• ${x.name} (pid ${x.pid})`).join('\n')}` : ''))) return;
+    b.disabled = true; b.textContent = 'Chiudo…';
+    try { await invoke('kill_process', { pid: p.pid }); } catch (e) { alert(e); }
+    runPrecheck();
   });
+  $('precheck').querySelectorAll('[data-ours]').forEach((b) => b.onclick = async () => { await stopModel(b); runPrecheck(); });
   return list;
 }
 $('pc-run').onclick = runPrecheck;
@@ -112,9 +126,16 @@ async function runPorts() {
 }
 $('ports-run').onclick = runPorts;
 
+let loadingId = '';        // a second click while the checks run must not start a second load
 async function loadProfile(id) {
+  if (loadingId) return;
+  loadingId = id; renderProfiles();
+  try { await loadChecked(id); } finally { loadingId = ''; renderProfiles(); }
+}
+
+async function loadChecked(id) {
   const list = await runPrecheck();
-  const others = list.filter((p) => p.closable);
+  const others = list.filter((p) => p.closable && p.root === p.pid);
   if (others.length && !confirm(`Ci sono ${others.length} processi che possono occupare GPU/RAM:\n` + others.map((p) => `• ${p.name} (${p.kind})`).join('\n') + '\n\nCaricare comunque il modello?')) return;
   $('load-error').classList.add('hidden');
   const p = profiles.find((x) => x.id === id);
@@ -140,6 +161,7 @@ async function poll() {
   setTimeout(poll, 1000);
 }
 
+let shownErr = '';
 function render() {
   const st = S.status, m = S.mon, s = S.stats;
   const pill = $('st-pill'); pill.className = 'pill ' + st;
@@ -148,7 +170,9 @@ function render() {
   $('top-tps').textContent = live > 0 ? live.toFixed(1) : (s.decode_tps ? s.decode_tps.toFixed(1) : '–');
   $('top-vram').textContent = m.vram_total ? `${gib(m.vram_used)}/${gib(m.vram_total)} GB` : '–';
   $('top-api').textContent = S.gw.running ? S.gw.addr : 'off';
-  if (st === 'error' && S.error) { $('load-error').textContent = S.error + '\n\nUltime righe del log:\n' + logLines.slice(-12).join('\n'); $('load-error').classList.remove('hidden'); }
+  // written once: rewriting it every second would undo a text selection
+  if (st === 'error' && S.error && shownErr !== S.error) { shownErr = S.error; $('load-error').textContent = S.error + '\n\nUltime righe del log:\n' + logLines.slice(-12).join('\n'); $('load-error').classList.remove('hidden'); }
+  if (st !== 'error' && shownErr) { shownErr = ''; $('load-error').classList.add('hidden'); }
   const key = `${st}|${S.profile?.id}|${st === 'loading' ? Math.floor(S.elapsed) : ''}`;
   if (key !== lastProfKey) { lastProfKey = key; renderProfiles(); }
 
@@ -172,6 +196,7 @@ function render() {
   const pre = s.prefill_ms ? `prefill ${s.prompt_tokens - s.prompt_reused}/${s.prompt_tokens} tok in ${s.prefill_ms} ms (${s.prefill_tps.toFixed(0)} tok/s)` : s.prompt_tokens ? `prompt ${s.prompt_tokens} tok` : '';
   $('m-pre').textContent = s.gen_tokens || s.prompt_tokens ? `${pre} · ${s.gen_tokens} generati${s.drafts ? ' · draft ' + s.drafts : ''}` : '';
   if ($('tab-monitor').classList.contains('active')) { renderLog(); drawChart(); }
+  renderJob();
   renderServer();
   renderUpdate();
   renderLibrary();
@@ -234,12 +259,14 @@ function formSettings() {
 $('s-gen').onclick = () => { const a = new Uint8Array(24); crypto.getRandomValues(a); $('s-key').value = 'sd-' + [...a].map((b) => b.toString(16).padStart(2, '0')).join(''); };
 $('s-save').onclick = async () => { try { await invoke('save_settings', { settings: formSettings() }); } catch (e) { alert(e); } };
 $('s-start').onclick = async () => { try { await invoke('save_settings', { settings: formSettings() }); await invoke('server_start'); } catch (e) { alert(e); } };
-$('s-stop').onclick = () => invoke('server_stop');
+$('s-stop').onclick = async () => { try { await invoke('server_stop'); } catch (e) { alert(e); } };
 
 let snipKey = '';
 function renderServer() {
   if (!formLoaded) fillForm();
   const g = S.gw;
+  $('s-stop').disabled = !g.running;
+  $('s-start').textContent = g.running ? 'Riavvia' : 'Avvia';
   $('s-status').innerHTML = g.running ? `<span style="color:var(--ok)">attivo su http://${esc(g.addr)}/v1</span>` : g.error ? `<span style="color:var(--err)">${esc(g.error)}</span>` : 'fermo';
   const lanOpen = $('s-host').value === '0.0.0.0' && !$('s-key').value.trim();
   if (lanOpen) $('s-status').innerHTML += '<br><span style="color:var(--warn)">Attenzione: con 0.0.0.0 e nessuna API key chiunque nella rete locale può usare il modello. Per OpenCode e Hermes su questo PC basta 127.0.0.1.</span>';
@@ -277,11 +304,12 @@ async function refreshGwModel() {
 }
 
 // ---------------------------------------------------------------- engine updates
-let U = null, uNew = null, uBusy = '', uSeq = -1, uProf = '';
+let U = null, uNew = null, uBusy = '', uProf = '';
 
 async function refreshUpdate() {
   try { U = await invoke('update_overview'); } catch (e) { console.error(e); return; }
   drawUpdate();
+  if (S) renderJob();
 }
 
 function benchLine(b) {
@@ -301,9 +329,11 @@ function drawUpdate() {
   $('u-installed').innerHTML = card('', `Originale (${esc(U.stock)})`, 'build con le modifiche locali', '', U.active ? `<button class="btn" data-act="" ${dis}>Ripristina</button>` : '') +
     U.installed.map((v) => {
       const meta = [v.patch && `modifiche locali: ${v.patch}`, v.ready && !v.q4lite && 'senza motore Compact: quei profili restano sull\'originale', v.deps_changed && 'attenzione: dipendenze Python cambiate, può non avviarsi'].filter(Boolean).map(esc).join(' · ');
-      const btns = !v.ready ? `<button class="btn" data-build="${esc(v.tag)}" ${dis}>Riprendi</button>`
-        : `<select data-bprof title="Profilo del confronto">${opts}</select><button class="btn ghost" data-bench="${esc(v.tag)}" ${dis}>Confronta</button>` + (U.active === v.tag ? '' : `<button class="btn" data-act="${esc(v.tag)}" ${dis}>Attiva</button>`);
-      return card(v.tag, `Strata ${esc(v.tag)}`, meta, v.ready ? benchLine(v.bench) : '<div class="state" style="color:var(--warn)">installazione incompleta</div>', btns);
+      const now = S?.upd?.busy && S.upd.tag === v.tag;
+      const del = U.active === v.tag ? '' : `<button class="btn ghost" data-rm="${esc(v.tag)}" ${dis}>Elimina</button>`;
+      const btns = now ? '' : !v.ready ? `<button class="btn" data-build="${esc(v.tag)}" ${dis}>Riprendi</button>${del}`
+        : (v.q4lite ? '' : `<button class="btn ghost" data-build="${esc(v.tag)}" ${dis} title="${esc(v.q4lite_error || 'Compila solo il motore dei profili Compact')}">Aggiungi Compact</button>`) + `<select data-bprof title="Profilo del confronto">${opts}</select><button class="btn ghost" data-bench="${esc(v.tag)}" ${dis}>Confronta</button>` + (U.active === v.tag ? '' : `<button class="btn" data-act="${esc(v.tag)}" ${dis}>Attiva</button>`) + del;
+      return card(v.tag, `Strata ${esc(v.tag)}`, meta, now ? '<div class="state muted">in lavorazione: i comandi sono nella barra in alto</div>' : v.ready ? benchLine(v.bench) : '<div class="state" style="color:var(--warn)">installazione incompleta: riprende da dove si era fermata</div>', btns);
     }).join('');
   if (uNew) {
     const have = new Set(U.installed.map((v) => v.tag));
@@ -312,7 +342,8 @@ function drawUpdate() {
   }
   const on = (sel, ev, f) => document.querySelectorAll(`#tab-update ${sel}`).forEach((e) => e[ev] = () => f(e));
   on('[data-bprof]', 'onchange', (e) => { uProf = e.value; drawUpdate(); });
-  on('[data-build]', 'onclick', (e) => updRun('update_build', { tag: e.dataset.build }, `Scaricare e compilare Strata ${e.dataset.build}?\n\nOccupa circa 2,5 GB e tiene impegnata la CPU durante la compilazione. La build attuale non viene toccata.`));
+  on('[data-build]', 'onclick', (e) => buildVersion(e.dataset.build));
+  on('[data-rm]', 'onclick', (e) => removeVersion(e.dataset.rm));
   on('[data-bench]', 'onclick', (e) => updRun('update_bench', { tag: e.dataset.bench, id: uProf }, `Confrontare l'originale con ${e.dataset.bench} sul profilo ${uProf}?\n\nIl modello viene caricato 4 volte. Se ora c'è un modello attivo viene fermato e ricaricato alla fine; nel frattempo non usare il gateway.`));
   on('[data-act]', 'onclick', async (e) => {
     const tag = e.dataset.act, v = U.installed.find((x) => x.tag === tag);
@@ -322,6 +353,15 @@ function drawUpdate() {
   });
 }
 
+function buildVersion(tag) {
+  const v = U?.installed.find((x) => x.tag === tag);
+  return updRun('update_build', { tag }, v?.ready ? `Compilare il motore Compact di Strata ${tag}?\n\nServe solo ai profili Compact. Richiede alcuni minuti di CPU; il resto della versione non cambia.`
+    : v ? `Riprendere l'installazione di Strata ${tag}?\n\nI file già compilati non vengono rifatti.`
+    : `Scaricare e compilare Strata ${tag}?\n\nOccupa circa 2,5 GB e tiene impegnata la CPU per un quarto d'ora circa. La build attuale non viene toccata. Puoi metterla in pausa o fermarla dalla barra in alto.`);
+}
+
+const removeVersion = (tag) => updRun('update_remove', { tag }, `Eliminare Strata ${tag}?\n\nLa sua cartella viene cancellata in modo definitivo, senza passare dal Cestino. Per riaverla bisogna installarla di nuovo.`);
+
 async function updRun(cmd, args, question) {
   if (!confirm(question)) return false;
   try { await invoke(cmd, args); } catch (e) { alert(e); return false; }
@@ -330,13 +370,8 @@ async function updRun(cmd, args, question) {
 }
 
 function renderUpdate() {
-  const u = S.upd;
-  if (u.busy !== uBusy) { uBusy = u.busy; refreshUpdate(); }
-  $('u-busy').textContent = u.busy || u.error || 'Attività';
-  $('u-cancel').classList.toggle('hidden', !u.busy);
-  if (u.seq !== uSeq) { uSeq = u.seq; $('u-log').textContent = u.lines.join('\n') || 'nessuna attività'; $('u-log').scrollTop = $('u-log').scrollHeight; }
+  if (S.upd.busy !== uBusy) { uBusy = S.upd.busy; refreshUpdate(); }
 }
-$('u-cancel').onclick = () => { if (confirm('Annullare l\'operazione in corso?')) invoke('update_cancel'); };
 $('u-check').onclick = async () => {
   $('u-new').innerHTML = '<span class="muted">controllo…</span>';
   try { uNew = await invoke('update_check'); await refreshUpdate(); } catch (e) { $('u-new').textContent = String(e); }
@@ -350,5 +385,6 @@ $('u-check').onclick = async () => {
   poll();
   bootMachine();
   runPorts();
+  refreshUpdate();          // an installation interrupted by an earlier run shows up at once
   refreshGwModel();
 })();

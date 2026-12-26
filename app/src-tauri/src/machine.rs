@@ -97,7 +97,7 @@ pub fn machine_setup(s: tauri::State<'_, S>) -> Result<(), String> {
     if terminal().is_some() {
         return Err("Strata è già installato".into());
     }
-    update::start(&s, "installo Strata".into(), false, |s| {
+    update::start(&s, "installo Strata".into(), update::Kind::Work, "", |s| {
         let f = write_runtime(&s.base, "install.ps1", INSTALLER)?;
         let mut c = hidden("powershell");
         c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&f).env("STRATA_FEED", FEED).env("STRATA_NO_PATH", "1");
@@ -112,7 +112,7 @@ pub fn machine_install(s: tauri::State<'_, S>, model: String) -> Result<(), Stri
     if !model.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)) || model.len() > 64 {
         return Err("nome del modello non valido".into());
     }
-    update::start(&s, format!("preparo {model} per questo PC"), false, move |s| {
+    update::start(&s, format!("preparo {model} per questo PC"), update::Kind::Work, "", move |s| {
         let base = s.base.to_string_lossy().to_string();
         update::run_logged(s, helper(&s.base, &["install", &base, &model])?)
     })
@@ -158,7 +158,7 @@ pub fn machine_tune(s: tauri::State<'_, S>, id: String) -> Result<(), String> {
     if !tunable(&p, read_config(&p).as_ref()) {
         return Err("questo motore non ha impostazioni da mettere a punto".into());
     }
-    update::start(&s, format!("metto a punto {}", p.name), true, move |s| {
+    update::start(&s, format!("metto a punto {}", p.name), update::Kind::Bench, "", move |s| {
         let was = update::loaded(s);
         stop_model_inner(s);
         let ctx = chosen_ctx(s, &p);

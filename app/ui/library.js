@@ -122,25 +122,14 @@ $('l-find').onsubmit = async (e) => {
   try { lFind = (await invoke('models_search', { text: $('l-q').value })).repos; } catch (x) { lFindErr = String(x); }
   drawLibrary();
 };
-$('l-cancel').onclick = () => { if (confirm('Annullare l\'operazione in corso? Un download interrotto riprende da dove era arrivato.')) invoke('update_cancel'); };
-
 // called by the state polling
 function renderLibrary() {
-  const u = S.upd, p = u.progress;
+  const u = S.upd;
   // a short job starts and ends between two polls: then only its log lines tell
   if (u.busy !== lBusy || (!u.busy && u.seq !== lSeq)) {
     lBusy = u.busy;
     if (!lBusy) refreshProfiles();
     if ($('tab-library').classList.contains('active')) { refreshLibrary(); if (!lBusy) loadCatalog(); }
   }
-  $('l-busy').textContent = u.busy || u.error || 'Attività';
-  $('l-cancel').classList.toggle('hidden', !u.busy);
-  const dl = u.busy && p?.total;
-  $('l-prog').classList.toggle('hidden', !dl);
-  if (dl) {
-    const left = p.speed > 0 ? (p.total - p.done) / p.speed : 0;
-    $('l-prog-bar').style.width = 100 * p.done / p.total + '%';
-    $('l-prog-t').textContent = `${(100 * p.done / p.total).toFixed(0)}% · ${(p.done / 1e9).toFixed(1)} di ${(p.total / 1e9).toFixed(1)} GB · ${(p.speed / 1e6).toFixed(0)} MB/s${left ? ` · circa ${left < 90 ? '1 minuto' : Math.round(left / 60) + ' minuti'}` : ''}`;
-  }
-  if (u.seq !== lSeq) { lSeq = u.seq; $('l-log').textContent = u.lines.join('\n') || 'nessuna attività'; $('l-log').scrollTop = $('l-log').scrollHeight; }
+  lSeq = u.seq;
 }

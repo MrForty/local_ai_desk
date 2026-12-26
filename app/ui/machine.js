@@ -1,7 +1,7 @@
 'use strict';
 // "Questo PC" tab: what this computer can run, the first installation, the speed tuning. Uses the helpers of app.js.
 
-let PC = null, pcBusy = '', pcSeq = -1;
+let PC = null, pcBusy = '';
 const gbs = (x) => `${Math.round(x)} GB`;
 
 async function openMachine() {
@@ -78,19 +78,10 @@ async function pcRun(cmd, args, question) {
 }
 
 $('pc-scan').onclick = openMachine;
-$('pc-cancel').onclick = () => { if (confirm('Annullare l\'operazione in corso?')) invoke('update_cancel'); };
 
 // called by the state polling
 function renderMachine() {
-  const u = S.upd, p = u.progress;
-  if (u.busy !== pcBusy) { pcBusy = u.busy; if (!pcBusy) { refreshProfiles(); openMachine(); } else drawMachine(); }
-  $('pc-busy').textContent = u.busy || u.error || 'Attività';
-  $('pc-cancel').classList.toggle('hidden', !u.busy);
-  const pct = !u.busy || !p ? null : p.planned ? 100 * (p.runs || 0) / p.planned : p.pct;
-  $('pc-prog').classList.toggle('hidden', pct == null);
-  if (pct != null) {
-    $('pc-prog-bar').style.width = pct + '%';
-    $('pc-prog-t').textContent = p.planned ? `misura ${Math.min((p.runs || 0) + 1, p.planned)} di ${p.planned}${p.left ? ` · circa ${p.left} min` : ''}` : (p.text || `${pct.toFixed(0)}%`);
-  }
-  if (u.seq !== pcSeq) { pcSeq = u.seq; $('pc-log').textContent = u.lines.join('\n') || 'nessuna attività'; $('pc-log').scrollTop = $('pc-log').scrollHeight; }
+  if (S.upd.busy === pcBusy) return;
+  pcBusy = S.upd.busy;
+  if (pcBusy) drawMachine(); else { refreshProfiles(); openMachine(); }
 }

@@ -8,7 +8,7 @@
 @media (max-width: 1250px) { .withprev .cx-list { display: none; } }
 #c-convs { flex: 1; overflow: auto; margin: 0 -6px; padding: 0 6px; }
 .cv { display: flex; align-items: center; border-radius: 7px; }
-.cv:hover { background: var(--panel2); } .cv.on { background: var(--panel2); box-shadow: inset 2px 0 0 var(--accent); }
+.cv:hover { background: var(--panel2); } .cv.on { background: var(--line); } .cv.on .cv-t { font-weight: 600; }
 .cv-t { flex: 1; min-width: 0; background: none; border: 0; color: var(--text); text-align: left; padding: 7px 9px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cv-in { flex: 1; min-width: 0; }
 .cv .ib { opacity: 0; } .cv:hover .ib, .cv .ib:focus-visible { opacity: 1; }

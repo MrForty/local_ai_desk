@@ -13,14 +13,14 @@
   <div class="brand"><span class="logo"><i></i><i></i><i></i></span>Local AI Desk</div>
   <div class="pill" id="st-pill"><span class="dot"></span><span id="st-text">spento</span></div>
   <div class="top-metrics">
-    <span title="Velocità di decode corrente">⚡ <b id="top-tps">–</b> tok/s</span>
+    <span title="Velocità di decode corrente"><b id="top-tps">–</b> tok/s</span>
     <span title="VRAM usata">VRAM <b id="top-vram">–</b></span>
     <span title="Gateway OpenAI">API <b id="top-api">off</b></span>
   </div>
 </header>
 
-<nav class="tabs">
-  <button data-tab="models" class="active">Modelli</button>
+<nav class="tabs" aria-label="Sezioni">
+  <button data-tab="models" class="active" aria-current="page">Modelli</button>
   <button data-tab="pc">Questo PC</button>
   <button data-tab="library">Libreria</button>
   <button data-tab="monitor">Monitor</button>
@@ -28,6 +28,25 @@
   <button data-tab="server">Server</button>
   <button data-tab="update">Aggiornamenti</button>
 </nav>
+
+<!-- one job at a time runs in the background: its state and its buttons stay here, on every tab and at every window size -->
+<section id="job" class="hidden" aria-label="Attività in corso">
+  <div class="job-row">
+    <span class="dot" aria-hidden="true"></span>
+    <div class="job-t"><b id="job-name" role="status"></b><span id="job-sub"></span></div>
+    <div class="job-btns">
+      <button class="btn ghost sm" id="job-log-b" aria-expanded="false" aria-controls="job-log">Dettagli</button>
+      <button class="btn ghost sm" id="job-pause">Pausa</button>
+      <button class="btn sm" id="job-resume">Riprendi</button>
+      <button class="btn danger sm" id="job-stop">Ferma</button>
+      <button class="btn sm" id="job-retry">Riprendi</button>
+      <button class="btn ghost sm" id="job-remove">Elimina</button>
+      <button class="btn ghost sm" id="job-close">Chiudi</button>
+    </div>
+  </div>
+  <div class="bar" id="job-bar" role="progressbar" aria-label="Avanzamento" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+  <pre id="job-log" class="reqlog hidden" tabindex="0" aria-label="Registro dell'attività"></pre>
+</section>
 
 <main>
   <!-- MODELS -->
@@ -61,11 +80,6 @@
         <h2>Messa a punto della velocità</h2>
         <div id="pc-tune"></div>
         <p class="muted small">Strata prova le impostazioni alternative del motore su questo PC, in circa 15 minuti, e tiene solo un miglioramento misurato. Il modello attivo viene fermato e poi ricaricato. La messa a punto vale per il contesto scelto nel profilo.</p>
-        <div class="card">
-          <div class="row"><h3 class="grow" id="pc-busy">Attività</h3><button class="btn ghost sm hidden" id="pc-cancel">Annulla</button></div>
-          <div id="pc-prog" class="hidden"><div class="bar"><i id="pc-prog-bar"></i></div><div class="muted small" id="pc-prog-t"></div></div>
-          <pre id="pc-log" class="reqlog">nessuna attività</pre>
-        </div>
       </div>
     </div>
   </section>
@@ -84,11 +98,6 @@
         <h2>Spazio e modelli installati</h2>
         <div id="l-space" class="card"></div>
         <div id="l-err" class="card error hidden"></div>
-        <div class="card">
-          <div class="row"><h3 class="grow" id="l-busy">Attività</h3><button class="btn ghost sm hidden" id="l-cancel">Annulla</button></div>
-          <div id="l-prog" class="hidden"><div class="bar"><i id="l-prog-bar"></i></div><div class="muted small" id="l-prog-t"></div></div>
-          <pre id="l-log" class="reqlog">nessuna attività</pre>
-        </div>
         <div id="l-mine"></div>
       </div>
     </div>
@@ -114,7 +123,7 @@
     <div class="card log-card">
       <div class="row">
         <h3>Log</h3>
-        <input id="log-q" placeholder="Cerca nel log…" class="grow">
+        <input id="log-q" aria-label="Cerca nel log" placeholder="Cerca nel log…" class="grow">
         <label class="chk"><input type="checkbox" id="log-auto" checked> autoscroll</label>
         <label class="chk"><input type="checkbox" id="log-eng" checked> righe engine</label>
         <button class="btn ghost sm" id="log-copy">Copia</button>
@@ -192,7 +201,7 @@
           </label>
           <label class="chk"><input type="checkbox" id="s-auto"> Avvia il gateway all'apertura dell'app</label>
           <div class="row">
-            <button class="btn" id="s-save">Salva</button>
+            <button class="btn ghost" id="s-save">Salva</button>
             <button class="btn" id="s-start">Avvia</button>
             <button class="btn ghost" id="s-stop">Ferma</button>
           </div>
@@ -217,10 +226,6 @@
         <h2>Versioni di Strata</h2>
         <div id="u-installed"></div>
         <p class="muted small">Ogni versione sta in una cartella propria e la build originale non viene mai modificata. Il cambio vale dal caricamento successivo.</p>
-        <div class="card">
-          <div class="row"><h3 class="grow" id="u-busy">Attività</h3><button class="btn ghost sm hidden" id="u-cancel">Annulla</button></div>
-          <pre id="u-log" class="reqlog">nessuna attività</pre>
-        </div>
       </div>
       <div>
         <h2>Novità <button class="btn ghost sm" id="u-check">Controlla aggiornamenti</button></h2>
@@ -232,6 +237,7 @@
 <script src="vendor/prism.js"></script>
 <script src="vendor/katex.min.js"></script>
 <script src="app.js"></script>
+<script src="job.js"></script>
 <script src="library.js"></script>
 <script src="machine.js"></script>
 <script src="chat.js"></script>
