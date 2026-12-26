@@ -6,7 +6,8 @@ const here = import.meta.dirname, exe = process.argv[2], shots = process.argv[3]
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'strata-chat-')), w = (n, t) => { const p = path.join(dir, n); fs.writeFileSync(p, t); return p; };
 fs.copyFileSync(exe, path.join(dir, 'LocalAIDesk.exe'));
 const cfg = w('cfg.json', JSON.stringify({ exe: process.execPath, args: ['--max-context', '32768'] }));
-w('profiles.json', JSON.stringify({ profiles: [{ id: 'finto', name: 'Modello finto', exe: process.execPath, args: [path.join(here, 'fake-model.mjs'), '--config', cfg, '--port', '18099'], cwd: dir, port: 18099, context: { default: 32768, choices: [32768], arg: '--max-context' } }] }));
+const prof = (id, name) => ({ id, name, exe: process.execPath, args: [path.join(here, 'fake-model.mjs'), '--config', cfg, '--port', '18099'], cwd: dir, port: 18099, context: { default: 32768, choices: [32768], arg: '--max-context' } });
+w('profiles.json', JSON.stringify({ profiles: [prof('finto', 'Modello finto'), prof('finto2', 'Secondo modello')] }));
 w('settings.json', JSON.stringify({ host: '127.0.0.1', port: 18098, api_key: '', last_profile: '', autostart_server: false, contexts: {}, engine: '' }));
 const txt = w('nota.txt', 'Il codice è perché-42.'), bin = w('foto.bin', Buffer.from([1, 0, 2, 0]));
 const stream = 'BT /F1 18 Tf 50 700 Td (Scadenza polizza 12 marzo) Tj ET';
@@ -73,10 +74,25 @@ try {
   const bo = await js(`return ${last}.querySelector('.bo summary').textContent + ' | ' + ${last}.querySelector('.body').textContent + ' | ' + ${last}.querySelectorAll('.bo details').length`);
   console.log('   ', bo); assert.match(bo, /soluzione \d di 3/); assert.match(bo, /troncata/); assert.match(bo, /seme 1 lunga 50/); assert.match(bo, /\| 2$/);
   assert.equal(await js(`return JSON.parse(localStorage.getItem('cx-cfg')).hard`), true); await js(`$('c-hard').click()`); await shot('4-compito-difficile'); ok('compito difficile: scarta la troncata, tiene la più corta, mostra le scartate');
+
+  // token: la chat ha già contato, la risposta fermata non ha un conteggio; poi il gateway con un altro modello
+  const tok = () => js(`return (await invoke('get_state',{since:0})).tokens.models`);
+  let [a] = await tok(); assert.equal(a.name, 'Modello finto'); assert.equal(a.unreported, 1); assert.equal(a.input, 100 * (a.requests - 1));
+  const before = a; await say('ancora'); [a] = await tok(); assert.deepEqual([a.requests, a.input, a.output], [before.requests + 1, before.input + 100, before.output + 50]);
+  await js(`await invoke('server_start')`);
+  const ask = (o, signal) => fetch('http://127.0.0.1:18098/v1/chat/completions', { method: 'POST', signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'finto2', messages: [{ role: 'user', content: 'ciao' }], chat_template_kwargs: {}, ...o }) });
+  await (await ask({ stream: true })).text(); await (await ask({ stream: false, seed: 1 })).text(); await (await ask({ stream: true, best_of: 3, seed: 1 })).text();
+  const stop = new AbortController(), cut = await ask({ stream: true, messages: [{ role: 'user', content: 'lento' }] }, stop.signal); await cut.body.getReader().read(); stop.abort(); await sleep(1500);
+  const [a2, b2] = await tok(); assert.deepEqual(a2, a, 'il cambio di modello non azzera'); assert.deepEqual([b2.name, b2.requests, b2.input, b2.output, b2.unreported], ['Secondo modello', 6, 500, 50 + 50 + 150, 1]);
+  await js(`document.querySelector('[data-tab=monitor]').click()`); await sleep(1300);
+  assert.equal(await js(`return $('m-tin').textContent`), (a.input + 500).toLocaleString('it-IT', { useGrouping: 'always' })); assert.match(await js(`return $('m-tout2').textContent`), /2 senza conteggio/); assert.equal(await js(`return $('m-tok-rows').rows.length`), 2);
+  await shot('5-token'); await cdp('Emulation.setDeviceMetricsOverride', { width: 960, height: 620, deviceScaleFactor: 1, mobile: false }); assert(await js(`const s=$('tab-monitor'); return s.scrollWidth <= s.clientWidth + 1`), 'il monitor scorre di lato'); await cdp('Emulation.clearDeviceMetricsOverride'); await js(`await invoke('server_stop'); document.querySelector('[data-tab=chat]').click()`); ok('token contati per chat, gateway, streaming, best-of-N e richieste interrotte');
+
   await js(`$('clear-chat').click()`); await say('seconda chat'); await shot('3-elenco');
   assert.equal(await js(`return document.querySelectorAll('.cv').length`), 2);
 
-  ws.close(); execSync(`taskkill /PID ${app.pid} /T /F`, { stdio: 'ignore' }); await sleep(1500); app = start(); await connect(); await sleep(800);
+  ws.close(); try { execSync(`taskkill /PID ${app.pid} /T /F`, { stdio: 'ignore' }); } catch { /* a child ended first */ } await sleep(1500); app = start(); await connect(); await sleep(800);
+  assert.deepEqual(await js(`return (await invoke('get_state',{since:0})).tokens.models`), []); ok('token azzerati al riavvio');
   await js(`window.confirm=()=>true; document.querySelector('[data-tab=chat]').click()`); await until(`document.querySelectorAll('.cv').length===2`, 'conversazioni salvate');
   await js(`document.querySelectorAll('.cv-t')[1].click()`); assert((await js(`return document.querySelectorAll('.msg').length`)) > 4); ok('conversazioni ritrovate dopo il riavvio');
   await js(`$('c-q').value='perché-42'; $('c-q').oninput()`); assert.equal(await js(`return document.querySelectorAll('.cv').length`), 1);

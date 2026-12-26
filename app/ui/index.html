@@ -115,6 +115,12 @@
       <div class="tile"><label>Expert in VRAM</label><b id="m-exp">–</b><small id="m-exp2"></small></div>
       <div class="tile"><label>Cache expert (hit)</label><b id="m-hit">–</b><small>ultima richiesta</small></div>
       <div class="tile"><label>Ultima richiesta</label><b id="m-dec">–</b><small id="m-pre"></small></div>
+      <div class="tile" title="Prompt inviati ai modelli da quando il programma è aperto. A ogni messaggio la conversazione viene rimandata per intero, quindi i token già in cache contano di nuovo."><label>Token in ingresso</label><b id="m-tin">–</b><small id="m-tin2"></small></div>
+      <div class="tile" title="Token scritti dai modelli da quando il programma è aperto, ragionamento compreso."><label>Token generati</label><b id="m-tout">–</b><small id="m-tout2"></small></div>
+    </div>
+    <div class="card tok-card hidden" id="m-tok">
+      <h3>Token per modello</h3>
+      <table><thead><tr><th>Modello</th><th>Ingresso</th><th>di cui in cache</th><th>Generati</th><th>Richieste</th></tr></thead><tbody id="m-tok-rows"></tbody></table>
     </div>
     <div class="card chart-card">
       <div class="row"><h3>tok/s (ultimi 2 minuti)</h3><span class="muted small" id="chart-max"></span></div>
